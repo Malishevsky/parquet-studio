@@ -1,0 +1,6 @@
+include README.md LICENSE VERIFICATION.md
+recursive-include src/parquet_studio/qml *.qml
+recursive-include scripts *.py *.ps1
+recursive-include packaging *.spec *.iss
+recursive-include tests *.py
+recursive-include .github/workflows *.yml

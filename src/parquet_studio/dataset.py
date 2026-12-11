@@ -1,0 +1,382 @@
+"""Read-only Parquet queries. Only validated identifiers and bound values enter SQL."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+import re
+from typing import Any
+
+import duckdb
+
+
+def ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def kind_of(type_name: str) -> str:
+    t = type_name.upper()
+    if re.search(r"\[\d*\]$", t):
+        return "array"
+    if t.startswith("STRUCT("):
+        return "struct"
+    if t.startswith("MAP("):
+        return "map"
+    if t in {"VARCHAR", "CHAR", "UUID", "JSON"} or t.startswith("ENUM("):
+        return "text"
+    if t in {"BLOB", "BIT", "VARBINARY"}:
+        return "binary"
+    if t.startswith(("DECIMAL", "NUMERIC")) or t in {
+        "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
+        "UINTEGER", "UBIGINT", "UHUGEINT", "FLOAT", "DOUBLE", "REAL", "BIGNUM", "VARINT",
+    }:
+        return "number"
+    return "scalar"
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    type: str
+    kind: str
+    fields: tuple[tuple[str, str], ...] = ()
+
+    def field(self, *names: str) -> tuple[str, str] | None:
+        return next(((n, t) for n, t in self.fields if n.lower() in names), None)
+
+    def public(self) -> dict:
+        return {"name": self.name, "type": self.type, "kind": self.kind,
+                "metrics": list(metrics(self)), "searchable": bool(text_exprs(self))}
+
+
+def field_sql(c: Column, names: tuple[str, ...]) -> tuple[str, str] | None:
+    f = c.field(*names)
+    if f is None:
+        return None
+    # Struct names come from DuckDB's schema, but still quote them as SQL strings.
+    return f"struct_extract({ident(c.name)}, '{f[0].replace(chr(39), chr(39)*2)}')", f[1]
+
+
+def array_dimensions(t: str) -> list[str]:
+    dims = []
+    while kind_of(t) == "array":
+        match = re.search(r"\[(\d*)\]$", t)
+        dims.append(match.group(1))
+        t = t[:match.start()]
+    return dims
+
+
+def elements_sql(q: str, t: str, depth=0) -> str:
+    inner = re.sub(r"\[\d*\]$", "", t)
+    if kind_of(inner) != "array":
+        return f"array_length({q})"
+    var = f"ps_element_{depth}"
+    return (f"CASE WHEN {q} IS NULL THEN NULL ELSE "
+            f"COALESCE(list_sum(list_transform({q}, lambda {var}: {elements_sql(var, inner, depth + 1)})), 0) END")
+
+
+def metrics(c: Column) -> dict[str, str]:
+    q = ident(c.name)
+    result = {}
+    if c.kind == "number":
+        result["value"] = q
+    elif c.kind == "text":
+        result["length"] = f"length(CAST({q} AS VARCHAR))"
+        result["bytes"] = f"octet_length(encode(CAST({q} AS VARCHAR)))"
+    elif c.kind == "array":
+        result["length"] = f"array_length({q})"
+        dims = array_dimensions(c.type)
+        if 1 < len(dims) <= 4:
+            result["elements"] = elements_sql(q, c.type)
+        result["ndim"] = f"CASE WHEN {q} IS NULL THEN NULL ELSE {len(dims)} END"
+    elif c.kind == "binary" and c.type.upper() in {"BLOB", "VARBINARY"}:
+        result["bytes"] = f"octet_length({q})"
+    elif c.kind == "map":
+        result["length"] = f"cardinality({q})"
+    elif c.kind == "struct":
+        b = field_sql(c, ("bytes", "data"))
+        a = field_sql(c, ("array", "samples", "waveform"))
+        r = field_sql(c, ("sampling_rate", "sample_rate"))
+        if b and kind_of(b[1]) == "binary" and b[1].upper() != "BIT":
+            result["bytes"] = f"octet_length({b[0]})"
+        if a and kind_of(a[1]) == "array":
+            # HF Audio stores a mono array or a channels-first matrix.
+            samples = (f"array_length({a[0]}[1])" if kind_of(re.sub(r"\[\d*\]$", "", a[1])) == "array"
+                       else f"array_length({a[0]})")
+            result["length"] = samples
+            if r and kind_of(r[1]) == "number":
+                result["seconds"] = f"({samples}::DOUBLE / NULLIF({r[0]}, 0))"
+    return result
+
+
+def text_exprs(c: Column) -> list[str]:
+    if c.kind in {"text", "number", "scalar"}:
+        return [f"CAST({ident(c.name)} AS VARCHAR)"]
+    if c.kind == "struct":
+        return [f"CAST(struct_extract({ident(c.name)}, '{n.replace(chr(39), chr(39)*2)}') AS VARCHAR)"
+                for n, t in c.fields if kind_of(t) == "text"]
+    # Text lists are searchable; numeric embeddings and blobs are not converted to text.
+    if c.kind == "array" and re.fullmatch(r"VARCHAR(?:\[\d*\])+", c.type.upper()):
+        return [f"CAST({ident(c.name)} AS VARCHAR)"]
+    return []
+
+
+def array_shape_sql(q: str, t: str, depth=0) -> str:
+    """Return dimensions only; no list elements are projected to the client.
+
+    DuckDB may scan encoded list pages to derive variable dimensions. Empty and
+    ragged inner dimensions are explicitly distinguished from rectangular ones.
+    """
+    inner = re.sub(r"\[\d*\]$", "", t)
+    outer = f"array_length({q})::VARCHAR"
+    if kind_of(inner) != "array" or depth >= 3:
+        return outer + (" || ', ...'" if kind_of(inner) == "array" else "")
+    var = f"ps_dim_{depth}"
+    dims = array_shape_sql(var, inner, depth + 1)
+    first_dims = array_shape_sql(f"({q})[1]", inner, depth + 1)
+    all_dims = f"list_transform({q}, lambda {var}: COALESCE({dims}, '?'))"
+    fixed = re.findall(r"\[(\d*)\]", inner)
+    empty = ", ".join(x or "?" for x in reversed(fixed)) or "?"
+    return (f"({outer} || ', ' || CASE WHEN array_length({q}) = 0 THEN '{empty}' "
+            f"WHEN list_unique({all_dims}) = 1 THEN COALESCE({first_dims}, '?') "
+            "ELSE 'ragged' END)")
+
+
+def shape_metadata(c: Column, columns: dict[str, Column]) -> str | None:
+    # Prefer separately stored shape metadata: this avoids deriving dimensions from list values.
+    for suffix in ("_shape", "_dimensions"):
+        col = columns.get(c.name + suffix)
+        if col and col.kind in {"array", "text"}:
+            return f"'shape=' || CAST({ident(col.name)} AS VARCHAR)"
+    if c.kind == "array":
+        dims = array_dimensions(c.type)
+        if dims and all(dims):
+            shape = ", ".join(dims) + ("," if len(dims) == 1 else "")
+            return f"'shape=({shape})'"
+        suffix = ",)" if len(dims) == 1 else ")"
+        return "'shape=(' || " + array_shape_sql(ident(c.name), c.type) + f" || '{suffix}'"
+    if c.kind == "struct":
+        field = field_sql(c, ("shape", "dimensions"))
+        if field and kind_of(field[1]) in {"array", "text"}:
+            return f"'shape=' || CAST({field[0]} AS VARCHAR)"
+        field = field_sql(c, ("array", "values", "tensor", "samples", "waveform", "data"))
+        if field and kind_of(field[1]) == "array":
+            return f"'shape=(' || {array_shape_sql(field[0], field[1])} || ')'"
+    return None
+
+
+def is_audio_column(c: Column) -> bool:
+    name = c.name.casefold()
+    if c.kind == "struct":
+        return (c.field("sampling_rate", "sample_rate") is not None and c.field("array", "samples", "waveform") is not None
+                or c.field("path") is not None and c.field("bytes", "data") is not None
+                or any(x in name for x in ("audio", "waveform", "speech", "sound")))
+    return c.kind == "binary" and any(x in name for x in ("audio", "waveform", "speech", "sound", "wav", "mp3"))
+
+
+def is_array_column(c: Column, columns: dict[str, Column]) -> bool:
+    if is_audio_column(c):
+        return False
+    if c.kind == "array":
+        return True
+    if c.kind == "binary":
+        return shape_metadata(c, columns) is not None or any(x in c.name.casefold() for x in ("numpy", "npy", "embedding", "tensor", "array", "features"))
+    return c.kind == "struct" and (c.field("array", "values", "tensor", "data") is not None or shape_metadata(c, columns) is not None)
+
+
+def preview_expr(c: Column, columns: dict[str, Column] | None = None) -> str:
+    q = ident(c.name)
+    shape = shape_metadata(c, columns or {})
+    if c.kind == "array":
+        body = f"'Array ' || COALESCE(({shape}), 'shape: unknown')"
+    elif c.kind == "binary" and "BIT" != c.type.upper():
+        body = f"'Binary (' || octet_length({q})::VARCHAR || ' B)'"
+    elif c.kind == "struct":
+        body = "'Audio'" if is_audio_column(c) else "'Struct'"
+        for k, label in (("bytes", " B"), ("length", " samples")):
+            if k in metrics(c):
+                body += f" || COALESCE(' / ' || ({metrics(c)[k]})::VARCHAR || '{label}', '')"
+    elif c.kind == "map":
+        body = f"'Map [' || cardinality({q})::VARCHAR || ']'"
+    else:
+        body = f"left(CAST({q} AS VARCHAR), 240)"
+    if c.kind in {"binary", "struct"} and shape:
+        body += f" || COALESCE(' / ' || ({shape}), '')"
+    elif c.kind == "binary" and is_array_column(c, columns or {}):
+        body += " || ' / shape: unavailable until Show'"
+    return f"CASE WHEN {q} IS NULL THEN 'NULL' ELSE {body} END"
+
+
+def parquet_files(path: Path) -> list[str]:
+    path = path.expanduser().resolve(strict=True)
+    if path.is_file() and path.suffix.lower() in {".parquet", ".pq"}:
+        return [str(path)]
+    if path.is_dir():
+        files = sorted(str(p) for p in path.rglob("*") if p.is_file() and p.suffix.lower() in {".parquet", ".pq"})
+        if files:
+            return files
+    raise ValueError("Select a .parquet/.pq file or a directory containing Parquet files.")
+
+
+class Dataset:
+    def __init__(self, path: str | Path):
+        self.path = Path(path).expanduser().resolve()
+        self.files = parquet_files(self.path)
+        self.db = duckdb.connect(":memory:")
+        try:
+            self.db.execute("SET preserve_insertion_order = true")
+            self.db.execute("SET autoinstall_known_extensions = false")
+            self.db.execute("SET autoload_known_extensions = false")
+            self.db.read_parquet(self.files, union_by_name=True).create_view("raw_data")
+            raw = self.db.execute("DESCRIBE raw_data").fetchall()
+            self.columns = []
+            for name, t, *_ in raw:
+                fields = ()
+                if kind_of(t) == "struct":
+                    # DuckDB's type object gives exact nested field names/types without parsing SQL.
+                    rel = self.db.sql(f"SELECT {ident(name)} FROM raw_data LIMIT 0")
+                    fields = tuple((n, str(typ)) for n, typ in rel.types[0].children)
+                self.columns.append(Column(name, t, kind_of(t), fields))
+            self.by_name = {c.name: c for c in self.columns}
+            used = {c.name.casefold() for c in self.columns}
+            def unused(base):
+                while base.casefold() in used:
+                    base += "_"
+                used.add(base.casefold())
+                return base
+            self.file_key = unused("__ps_file")
+            self.row_key = unused("__ps_row")
+            if not {"filename", "file_row_number"}.intersection({n.casefold() for n in self.by_name}):
+                self.db.read_parquet(self.files, union_by_name=True, filename=True,
+                                     file_row_number=True).create_view("keyed_data")
+                self.db.execute(f"CREATE VIEW dataset AS SELECT * EXCLUDE(filename, file_row_number), "
+                                f"filename AS {ident(self.file_key)}, file_row_number AS {ident(self.row_key)} FROM keyed_data")
+            else:
+                # Preserve actual user columns named filename/file_row_number. Single-thread scan makes fallback row keys repeatable.
+                self.db.execute("SET threads = 1")
+                self.db.execute(f"CREATE VIEW dataset AS SELECT *, '' AS {ident(self.file_key)}, "
+                                f"row_number() OVER () AS {ident(self.row_key)} FROM raw_data")
+            self.total = self.db.execute("SELECT count(*) FROM raw_data").fetchone()[0]
+            self.size = sum(Path(p).stat().st_size for p in self.files)
+            self._count_cache: tuple[Any, int] | None = None
+        except BaseException:
+            self.db.close()
+            raise
+
+    def close(self):
+        self.db.close()
+
+    def _column(self, name: str) -> Column:
+        if name not in self.by_name:
+            raise ValueError(f"Unknown column: {name}")
+        return self.by_name[name]
+
+    def _where(self, search: str, search_column: str, filters: list[dict]) -> tuple[str, list]:
+        clauses, params = [], []
+        if search:
+            cols = [self._column(search_column)] if search_column else self.columns
+            exprs = [e for c in cols for e in text_exprs(c)]
+            if not exprs:
+                raise ValueError("No searchable text or scalar columns in this selection.")
+            clauses.append("(" + " OR ".join(f"contains(lower({e}), lower(?))" for e in exprs) + ")")
+            params.extend([search] * len(exprs))
+        for f in filters:
+            c = self._column(f["column"])
+            q = ident(c.name)
+            op, value = f["op"], str(f.get("value", ""))
+            if op in {"is null", "is not null"}:
+                clauses.append(f"{q} {op.upper()}")
+            elif op in {"contains", "equals"}:
+                exprs = text_exprs(c)
+                if not exprs:
+                    raise ValueError(f"{c.name} is not text-searchable.")
+                cond = (lambda e: f"contains(lower({e}), lower(?))") if op == "contains" else (lambda e: f"lower({e}) = lower(?)")
+                clauses.append("(" + " OR ".join(cond(e) for e in exprs) + ")")
+                params.extend([value] * len(exprs))
+            else:
+                parts = op.split(" ")
+                if len(parts) != 2 or parts[1] not in {">=", "<=", "=", ">", "<"} or parts[0] not in metrics(c):
+                    raise ValueError(f"Filter {op!r} is not available for {c.name} ({c.type}).")
+                try:
+                    number = Decimal(value)
+                    if not number.is_finite():
+                        raise ValueError
+                    if parts[0] in {"bytes", "length", "elements", "ndim"} and (number < 0 or number != number.to_integral_value()):
+                        raise ValueError
+                except (InvalidOperation, ValueError):
+                    raise ValueError(f"Invalid numeric filter value: {value}") from None
+                clauses.append(f"({metrics(c)[parts[0]]}) {parts[1]} ?")
+                params.append(number)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
+
+    def page(self, search="", search_column="", filters=None, sort_column="", descending=False,
+             sort_metric="", page=0, size=100) -> dict:
+        filters = filters or []
+        size = min(500, max(10, int(size)))
+        where, params = self._where(search, search_column, filters)
+        cache_key = (where, tuple(params))
+        if not where:
+            count = self.total
+        elif self._count_cache and self._count_cache[0] == cache_key:
+            count = self._count_cache[1]
+        else:
+            count = self.db.execute("SELECT count(*) FROM raw_data" + where, params).fetchone()[0]
+            self._count_cache = (cache_key, count)
+        page = max(0, min(int(page), max(0, (count - 1) // size)))
+        order = []
+        if sort_column:
+            c = self._column(sort_column)
+            opts = metrics(c)
+            if sort_metric:
+                if sort_metric not in opts:
+                    raise ValueError(f"Invalid sort metric: {sort_metric}")
+                expr = opts[sort_metric]
+            elif c.kind in {"array", "binary", "struct", "map"} and opts:
+                expr = next(iter(opts.values()))
+            elif c.kind in {"struct", "map", "binary", "array"}:
+                raise ValueError("Select a sortable column or a size metric.")
+            else:
+                expr = ident(c.name)
+            order.append(expr + (" DESC" if descending else " ASC") + " NULLS LAST")
+        order.extend([ident(self.file_key), ident(self.row_key)])
+        sql = ("SELECT " + ", ".join([ident(self.file_key), ident(self.row_key)] + [preview_expr(c, self.by_name) for c in self.columns])
+               + " FROM dataset" + where + " ORDER BY " + ", ".join(order) + " LIMIT ? OFFSET ?")
+        rows = self.db.execute(sql, [*params, size, page * size]).fetchall()
+        return {"rows": [list(r[2:]) for r in rows], "keys": [r[:2] for r in rows],
+                "count": count, "page": page, "size": size}
+
+    def _row(self, key, expressions):
+        row = self.db.execute(
+            f"SELECT {', '.join(expressions)} FROM dataset WHERE {ident(self.file_key)} = ? AND {ident(self.row_key)} = ?", list(key)
+        ).fetchone()
+        if row is None:
+            raise ValueError("Row is no longer available. Reload the dataset.")
+        return row
+
+    def detail(self, key: tuple) -> dict:
+        """Inspect scalar fields and metadata, never materialize complex payloads."""
+        expressions = [preview_expr(c, self.by_name) if c.kind in {"array", "struct", "binary", "map"}
+                       else (f"left(CAST({ident(c.name)} AS VARCHAR), 12000)" if c.kind == "text" else ident(c.name))
+                       for c in self.columns]
+        return dict(zip(self.by_name, self._row(key, expressions)))
+
+    def value(self, key: tuple, column: str, action: str):
+        """Explicit, single-column payload retrieval (Show / Play / Download)."""
+        if action not in {"show", "play", "download"}:
+            raise ValueError("A payload requires an explicit Show, Play, or Download action.")
+        c = self._column(column)
+        if action == "show" and not is_array_column(c, self.by_name):
+            raise ValueError("Only array/tensor fields support Show.")
+        if action != "show" and is_array_column(c, self.by_name):
+            raise ValueError("Array/tensor payloads require Show.")
+        if action == "show" and c.kind == "binary":
+            shape = self.by_name.get(c.name + "_shape") or self.by_name.get(c.name + "_dimensions")
+            dtype = self.by_name.get(c.name + "_dtype")
+            if shape and dtype:
+                value, shape_value, dtype_value = self._row(key, [ident(c.name), ident(shape.name), ident(dtype.name)])
+                return {"data": value, "shape": shape_value, "dtype": dtype_value}
+        return self._row(key, [ident(c.name)])[0]
+
+    def describe(self):
+        return {"path": str(self.path), "files": self.files, "total": self.total, "size": self.size,
+                "columns": [{"name": c.name, "type": c.type, "kind": c.kind, "fields": c.fields} for c in self.columns]}
