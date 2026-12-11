@@ -46,6 +46,8 @@ def serve(source=sys.stdin, out=sys.stdout, dataset_factory=None):
                     dataset = None
                     dataset = dataset_factory(request["path"])
                     result = dataset.describe()
+                    if request.get("first_page"):
+                        result = result, dataset.page()
                 elif op == "close":
                     emit(out, {"ok": True, "result": None})
                     break

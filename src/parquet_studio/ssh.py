@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -62,7 +61,6 @@ def system_profiles():
     return result
 
 
-@contextmanager
 def connect(profile: dict, password: str, known_hosts: Path, approved=""):
     client = paramiko.SSHClient()
     client.load_system_host_keys()
@@ -88,11 +86,55 @@ def connect(profile: dict, password: str, known_hosts: Path, approved=""):
         transport = client.get_transport()
         if transport:
             transport.set_keepalive(20)
-        with client.open_sftp() as sftp:
-            sftp.get_channel().settimeout(30)
-            yield sftp
-    finally:
+        return client
+    except BaseException:
         client.close()
+        raise
+
+
+class SSHConnection:
+    """Worker-owned transport with one reusable SFTP channel."""
+
+    def __init__(self, profile, password, known_hosts, approved):
+        self.credentials = self._credentials(profile, password)
+        self.client = connect(profile, password, known_hosts, approved)
+        self._sftp = None
+
+    @staticmethod
+    def _credentials(profile, password):
+        return (profile["host"].strip(), int(profile.get("port") or 22), profile.get("user") or "",
+                profile.get("key") or "", profile.get("alias") or "", password)
+
+    def matches(self, profile, password):
+        return self.credentials == self._credentials(profile, password) and self.active
+
+    @property
+    def active(self):
+        transport = self.client.get_transport()
+        return transport is not None and transport.is_active() and transport.is_authenticated()
+
+    def open_session(self):
+        return self.client.get_transport().open_session(timeout=20)
+
+    @property
+    def sftp(self):
+        if self._sftp is not None and self._sftp.get_channel().closed:
+            self.reset_sftp()
+        if self._sftp is None:
+            self._sftp = self.client.open_sftp()
+            self._sftp.get_channel().settimeout(30)
+        return self._sftp
+
+    def reset_sftp(self):
+        if self._sftp is not None:
+            self._sftp.close()
+            self._sftp = None
+
+    def close(self):
+        try:
+            self.reset_sftp()
+        finally:
+            self.client.close()
 
 
 def is_parquet(name):

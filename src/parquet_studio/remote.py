@@ -4,12 +4,12 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
+import select
 import shlex
 import posixpath
 import time
 
 from .dataset import Column
-from .ssh import connect
 
 BOOTSTRAP = '''import json, sys, types, traceback
 try:
@@ -43,35 +43,33 @@ def decode_value(value):
 
 
 class RemoteDataset:
-    def __init__(self, profile, password, path, known_hosts, approved, cancel):
+    def __init__(self, connection, cancel):
         self.cancel = cancel
         self.channel = None
-        self.connection = connect(profile, password, known_hosts, approved)
-        self.sftp = None
+        self.connection = connection
         self.buffer = bytearray()
         self.errors = bytearray()
-        try:
-            self.sftp = self.connection.__enter__()
-            normalized = self.sftp.normalize(path or ".")
-            transport = self.sftp.get_channel().get_transport()
-            self.channel = transport.open_session(timeout=20)
-            self.channel.settimeout(30)
-            python = profile.get("python") or "python3"
-            if python.startswith("~/"):
-                python = posixpath.join(self.sftp.normalize("."), python[2:])
-            # The executable is one quoted POSIX path, not an arbitrary command.
-            self.channel.exec_command(shlex.quote(python) + " -u -c " + shlex.quote(BOOTSTRAP))
-            self._send(sources())
-            if self._receive() != "parquet-studio-rpc-v1":
-                raise RuntimeError("Invalid remote worker handshake.")
-            meta = self._rpc("open", path=normalized)
-            self.path = meta["path"]
-            self.files, self.total, self.size = meta["files"], meta["total"], meta["size"]
-            self.columns = [Column(c["name"], c["type"], c["kind"], tuple(tuple(f) for f in c["fields"])) for c in meta["columns"]]
-            self.by_name = {c.name: c for c in self.columns}
-        except BaseException:
-            self.close()
-            raise
+
+    def open(self, python, path):
+        normalized = self.connection.sftp.normalize(path or ".")
+        if python.startswith("~/"):
+            python = posixpath.join(self.connection.sftp.normalize("."), python[2:])
+        if self.cancel.is_set():
+            raise InterruptedError("Operation cancelled.")
+        self.channel = self.connection.open_session()
+        self.channel.settimeout(30)
+        # Quote the executable as one POSIX path.
+        self.channel.exec_command(shlex.quote(python) + " -u -c " + shlex.quote(BOOTSTRAP))
+        self._send(sources())
+        if self._receive() != "parquet-studio-rpc-v1":
+            raise RuntimeError("Invalid remote worker handshake.")
+        meta, first_page = self._rpc("open", path=normalized, first_page=True)
+        self.path = meta["path"]
+        self.files, self.total, self.size = meta["files"], meta["total"], meta["size"]
+        self.columns = [Column(c["name"], c["type"], c["kind"], tuple(tuple(f) for f in c["fields"]))
+                        for c in meta["columns"]]
+        self.by_name = {c.name: c for c in self.columns}
+        return first_page
 
     def set_cancel(self, cancel):
         self.cancel = cancel
@@ -82,8 +80,7 @@ class RemoteDataset:
         self.channel.sendall((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
 
     def _receive(self, payload=False):
-        # Polling allows cancellation while DuckDB scans. Closing a cancelled
-        # channel invalidates that remote session; no full-download fallback.
+        # Wait for data immediately, with a bounded wait to notice cancellation.
         last_data = time.monotonic()
         scan_from = 0
         while True:
@@ -106,20 +103,20 @@ class RemoteDataset:
                 self.errors.extend(self.channel.recv_stderr(32768))
                 self.errors = self.errors[-8192:]
             if self.channel.recv_ready():
-                chunk = self.channel.recv(65536)
+                chunk = self.channel.recv(256 * 1024)
                 self.buffer.extend(chunk)
                 last_data = time.monotonic()
                 if len(self.buffer) > MAX_RESPONSE:
                     self.channel.close()
                     raise ValueError("Selected response exceeds 384 MiB. Reopen the dataset.")
-            elif self.channel.closed or self.channel.exit_status_ready():
+            elif self.channel.closed or self.channel.eof_received or self.channel.exit_status_ready():
                 message = self.errors.decode("utf-8", errors="replace").strip()
                 raise ConnectionError("Remote worker exited. Check Python/DuckDB and SSH exec permissions. " + message)
             elif time.monotonic() - last_data > 600:
                 self.channel.close()
                 raise TimeoutError("Remote query timed out. Reopen the dataset.")
             else:
-                time.sleep(0.025)
+                select.select([self.channel], [], [], 0.1)
 
     def _rpc(self, op, **kwargs):
         self._send({"op": op, **kwargs})
@@ -138,6 +135,3 @@ class RemoteDataset:
         if self.channel is not None:
             self.channel.close()
             self.channel = None
-        if self.sftp is not None:
-            self.connection.__exit__(None, None, None)
-            self.sftp = None

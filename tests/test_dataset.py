@@ -34,7 +34,9 @@ def test_schema_and_paging(dataset):
     p2 = dataset.page(page=1, size=10)
     assert set(p["keys"]).isdisjoint(p2["keys"])
     assert dataset.detail(p["keys"][0])["id"] == 0
-    assert dataset.page(page=99, size=10)["page"] == 2
+    last = dataset.page(page=99, size=10)
+    assert last["page"] == 2
+    assert [r[0] for r in last["rows"]] == [str(i) for i in range(20, 30)]
 
 
 def test_literal_case_insensitive_search(dataset):
@@ -177,7 +179,9 @@ def test_real_worker_metadata_and_explicit_value(dataset):
             assert result["ok"], result
             return result["result"]
         assert exchange(sources()) == "parquet-studio-rpc-v1"
-        assert exchange({"op": "open", "path": str(dataset.path)})["total"] == 30
+        metadata, first_page = exchange({"op": "open", "path": str(dataset.path), "first_page": True})
+        assert metadata["total"] == 30
+        assert first_page == exchange({"op": "page", "options": {}})
         page = exchange({"op": "page", "options": {"size": 10}})
         key = page["keys"][0]
         metadata = exchange({"op": "detail", "key": key})

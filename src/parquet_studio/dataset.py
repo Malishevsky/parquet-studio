@@ -265,7 +265,8 @@ class Dataset:
                 return base
             self.file_key = unused("__ps_file")
             self.row_key = unused("__ps_row")
-            if not {"filename", "file_row_number"}.intersection({n.casefold() for n in self.by_name}):
+            self._physical_keys = not {"filename", "file_row_number"}.intersection(used)
+            if self._physical_keys:
                 self.db.read_parquet(self.files, **scan_options, filename=True,
                                      file_row_number=True).create_view("keyed_data")
                 self.db.execute(f"CREATE VIEW dataset AS SELECT * EXCLUDE(filename, file_row_number), "
@@ -342,6 +343,15 @@ class Dataset:
             count = self.db.execute("SELECT count(*) FROM raw_data" + where, params).fetchone()[0]
             self._count_cache = (cache_key, count)
         page = max(0, min(int(page), max(0, (count - 1) // size)))
+        offset = page * size
+        limit = " LIMIT ? OFFSET ?"
+        if not where and not sort_column and self._physical_keys and len(self.files) == 1:
+            # The physical row numbers already match the original order in one file.
+            # A bounded scan avoids sorting and computing previews for skipped rows.
+            row_key = ident(self.row_key)
+            where = f" WHERE {row_key} >= ? AND {row_key} < ?"
+            params = [offset, offset + size]
+            limit = ""
         order = []
         if sort_column:
             c = self._column(sort_column)
@@ -359,14 +369,15 @@ class Dataset:
             order.append(expr + (" DESC" if descending else " ASC") + " NULLS LAST")
         order.extend([ident(self.file_key), ident(self.row_key)])
         sql = ("SELECT " + ", ".join([ident(self.file_key), ident(self.row_key)] + [preview_expr(c, self.by_name) for c in self.columns])
-               + " FROM dataset" + where + " ORDER BY " + ", ".join(order) + " LIMIT ? OFFSET ?")
-        rows = self.db.execute(sql, [*params, size, page * size]).fetchall()
+               + " FROM dataset" + where + " ORDER BY " + ", ".join(order) + limit)
+        rows = self.db.execute(sql, [*params, size, offset] if limit else params).fetchall()
         return {"rows": [list(r[2:]) for r in rows], "keys": [r[:2] for r in rows],
                 "count": count, "page": page, "size": size}
 
     def _row(self, key, expressions):
         row = self.db.execute(
-            f"SELECT {', '.join(expressions)} FROM dataset WHERE {ident(self.file_key)} = ? AND {ident(self.row_key)} = ?", list(key)
+            f"SELECT {', '.join(expressions)} FROM dataset "
+            f"WHERE {ident(self.file_key)} = ? AND {ident(self.row_key)} = ? LIMIT 1", list(key)
         ).fetchone()
         if row is None:
             raise ValueError("Row is no longer available. Reload the dataset.")
