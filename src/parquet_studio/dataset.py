@@ -218,6 +218,23 @@ def parquet_files(path: Path) -> list[str]:
     raise ValueError("Select a .parquet/.pq file or a directory containing Parquet files.")
 
 
+def hive_partitioning_enabled(files: list[str]) -> bool:
+    """Enable Hive columns only for a consistent key=value directory layout.
+
+    DuckDB's Python read_parquet API defaults to False, and forcing True on
+    mixed partition layouts raises a Hive partition mismatch error.
+    """
+    def keys(file: str) -> frozenset[str]:
+        return frozenset(key for part in Path(file).parent.parts
+                         for key, sep, value in [part.partition("=")]
+                         if sep and key and value)
+
+    if not files:
+        return False
+    first = keys(files[0])
+    return bool(first) and all(keys(file) == first for file in files[1:])
+
+
 class Dataset:
     def __init__(self, path: str | Path):
         self.path = Path(path).expanduser().resolve()
@@ -227,7 +244,9 @@ class Dataset:
             self.db.execute("SET preserve_insertion_order = true")
             self.db.execute("SET autoinstall_known_extensions = false")
             self.db.execute("SET autoload_known_extensions = false")
-            self.db.read_parquet(self.files, union_by_name=True).create_view("raw_data")
+            scan_options = {"union_by_name": True,
+                            "hive_partitioning": hive_partitioning_enabled(self.files)}
+            self.db.read_parquet(self.files, **scan_options).create_view("raw_data")
             raw = self.db.execute("DESCRIBE raw_data").fetchall()
             self.columns = []
             for name, t, *_ in raw:
@@ -247,7 +266,7 @@ class Dataset:
             self.file_key = unused("__ps_file")
             self.row_key = unused("__ps_row")
             if not {"filename", "file_row_number"}.intersection({n.casefold() for n in self.by_name}):
-                self.db.read_parquet(self.files, union_by_name=True, filename=True,
+                self.db.read_parquet(self.files, **scan_options, filename=True,
                                      file_row_number=True).create_view("keyed_data")
                 self.db.execute(f"CREATE VIEW dataset AS SELECT * EXCLUDE(filename, file_row_number), "
                                 f"filename AS {ident(self.file_key)}, file_row_number AS {ident(self.row_key)} FROM keyed_data")
