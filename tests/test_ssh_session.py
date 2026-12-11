@@ -1,3 +1,6 @@
+from pathlib import Path
+import posixpath
+import stat
 from threading import Event
 from types import SimpleNamespace
 
@@ -5,11 +8,20 @@ from paramiko import SSHException
 import pytest
 
 from parquet_studio import service
+from parquet_studio.ssh import list_remote
 
 
 @pytest.fixture
 def session(monkeypatch, tmp_path):
     connections = []
+    root = tmp_path / "server"
+    root.mkdir()
+    (root / "second").mkdir()
+    (root / "data.jsonl").write_text('{"id":1,"audio":"clip.wav"}\n', encoding="utf-8")
+    (root / "second" / "data.jsonl").write_text('{"id":2}\n', encoding="utf-8")
+    (root / "clip.wav").write_bytes(b"test audio data")
+    cache = tmp_path / "cache"
+    cache.mkdir()
 
     class Connection:
         def __init__(self, profile, password, known_hosts, approved):
@@ -18,6 +30,10 @@ def session(monkeypatch, tmp_path):
             self.closed = 0
             self.failure = None
             self.credentials = profile["host"], password
+            self.downloads = []
+            self.ranges = []
+            self.interrupt = False
+            self.resets = 0
             connections.append(self)
 
         def matches(self, profile, password):
@@ -27,35 +43,54 @@ def session(monkeypatch, tmp_path):
             self.active = False
             self.closed += 1
 
-    def list_remote(connection, path):
-        if connection.failure:
-            raise connection.failure
-        return path
+        def reset_sftp(self):
+            self.resets += 1
 
-    class Dataset:
-        def __init__(self, connection, cancel):
-            self.connection = connection
-            self.closed = False
+        def normalize(self, path):
+            if self.failure:
+                raise self.failure
+            return posixpath.normpath("/" + path.lstrip("/"))
 
-        def open(self, python, path):
-            self.path = path
-            self.columns, self.files = [], []
-            self.size = self.total = 0
-            return {"keys": [], "rows": []}
+        def stat(self, path):
+            return (root / path.lstrip("/")).stat()
 
-        def close(self):
-            self.closed = True
+        def listdir_attr(self, path):
+            return [SimpleNamespace(filename=file.name, st_mode=file.lstat().st_mode, st_size=file.lstat().st_size)
+                    for file in (root / path.lstrip("/")).iterdir()]
+
+        def getfo(self, path, output, callback, **_):
+            self.downloads.append(path)
+            data = (root / path.lstrip("/")).read_bytes()
+            output.write(data)
+            if self.interrupt:
+                cancel.set()
+            callback(len(data), len(data))
+            return len(data)
+
+        def get(self, path, destination, **kwargs):
+            with open(destination, "wb") as file:
+                self.getfo(path, file, **kwargs)
+
+        def open(self, path, mode):
+            assert mode == "rb"
+            source = (root / path.lstrip("/")).open("rb")
+
+            def readv(parts, **_):
+                for offset, length in parts:
+                    self.ranges.append((path, offset, length))
+                    source.seek(offset)
+                    yield source.read(length)
+
+            return SimpleNamespace(readv=readv, close=source.close)
 
     monkeypatch.setattr(service, "SSHConnection", Connection)
-    monkeypatch.setattr(service, "list_remote", list_remote)
-    monkeypatch.setattr(service, "RemoteDataset", Dataset)
-    worker = service.Service(SimpleNamespace(known_hosts=tmp_path / "known_hosts"))
+    worker = service.Service(SimpleNamespace(known_hosts=tmp_path / "known_hosts", cache=cache))
     cancel = Event()
 
-    def browse(host="server", password="pass", path="/first"):
+    def browse(host="server", password="pass", path="/"):
         return worker.browse({"host": host}, password, path, "", cancel, lambda *_: None)
 
-    def open_dataset(path="/data.parquet"):
+    def open_dataset(path="/data.jsonl"):
         return worker.open_remote({"host": "server"}, "pass", path, "", cancel, lambda *_: None)
 
     yield worker, connections, browse, open_dataset
@@ -64,14 +99,16 @@ def session(monkeypatch, tmp_path):
 
 def test_browse_and_open_reuse_transport(session):
     worker, connections, browse, open_dataset = session
-    assert browse() == "/first"
-    assert browse(path="/second") == "/second"
-    open_dataset()
-    first_dataset = worker.dataset
-    open_dataset("/second.parquet")
-    assert first_dataset.closed
+    assert browse()["path"] == "/"
+    assert browse(path="/second")["path"] == "/second"
+    assert not connections[0].downloads
+    assert open_dataset()["path"] == "/data.jsonl"
+    first_path = Path(worker.dataset.files[0])
+    assert first_path.is_file()
+    open_dataset("/second/data.jsonl")
+    assert not first_path.exists()
     assert len(connections) == 1
-    assert worker.dataset.connection is connections[0]
+    assert worker._remote.connection is connections[0]
     assert connections[0].active
 
 
@@ -81,7 +118,7 @@ def test_browsing_other_credentials_keeps_open_dataset_alive(session):
     browse(password="other")
     browse(host="other")
     assert [c.closed for c in connections] == [0, 1, 0]
-    assert worker.dataset.connection is connections[0]
+    assert worker._remote.connection is connections[0]
     browse()
     assert [c.closed for c in connections] == [0, 1, 1]
     worker.close()
@@ -92,7 +129,7 @@ def test_browse_reconnects_on_cached_channel_failure(session):
     _, connections, browse, _ = session
     browse()
     connections[0].failure = SSHException("Connection dropped")
-    assert browse() == "/first"
+    assert browse()["path"] == "/"
     assert [c.closed for c in connections] == [1, 0]
 
 
@@ -103,3 +140,84 @@ def test_path_error_does_not_reconnect(session):
     with pytest.raises(FileNotFoundError):
         browse()
     assert len(connections) == 1
+
+
+def test_remote_directory_queries_and_audio(session):
+    worker, connections, _, open_dataset = session
+    snapshot = open_dataset("/")
+    connection = connections[0]
+    assert snapshot["fileCount"] == snapshot["total"] == 2
+    assert connection.downloads == ["/data.jsonl", "/second/data.jsonl"]
+    connection.active = False
+    cancel, progress = Event(), lambda *_: None
+    assert worker.page({"search": "clip"}, cancel, progress)["count"] == 1
+    assert worker.detail(0, cancel, progress)[0]["text"] == "1"
+    connection.active = True
+    clip = worker.audio("audio", "", cancel, progress)
+    assert Path(clip).read_bytes() == b"test audio data"
+    assert connection.downloads[-1] == "/clip.wav"
+    worker.close()
+    assert not list(worker.settings.cache.iterdir())
+
+
+def test_cancel_removes_partial_cache_and_keeps_current_dataset(session):
+    worker, connections, _, open_dataset = session
+    open_dataset()
+    connections[0].interrupt = True
+    old_path = Path(worker.dataset.files[0])
+    with pytest.raises(InterruptedError):
+        open_dataset("/second")
+    assert list(worker.settings.cache.iterdir()) == [old_path.parent]
+    assert Path(worker.dataset.files[0]) == old_path
+    assert connections[0].resets == 1
+
+
+def test_remote_parquet_pages_read_ranges_instead_of_downloading(session):
+    import duckdb
+
+    worker, connections, _, open_dataset = session
+    directory = worker.settings.cache.parent / "server" / "parquet"
+    directory.mkdir()
+    with duckdb.connect() as db:
+        for shard in range(2):
+            db.execute(f"""COPY (
+                SELECT i + {shard * 16000} AS id, repeat(md5(i::VARCHAR), 10) AS label
+                FROM range(16000) t(i)
+            ) TO '{(directory / f'{shard}.parquet').as_posix()}' (COMPRESSION uncompressed, ROW_GROUP_SIZE 2048)""")
+
+    snapshot = open_dataset("/parquet")
+    connection = connections[0]
+    assert snapshot["total"] == 32000
+    assert snapshot["rows"][0][0] == "0"
+    assert connection.downloads == []
+    assert not list(worker.settings.cache.iterdir())
+    assert sum(length for _, _, length in connection.ranges) < snapshot["fileSize"] // 3
+    cancel, progress = Event(), lambda *_: None
+    assert worker.page({"page": 160}, cancel, progress)["rows"][0][0] == "16000"
+    assert worker.detail(0, cancel, progress)[0]["text"] == "16000"
+
+    (directory / "records.jsonl").write_text('{"id":32000,"label":"last"}\n', encoding="utf-8")
+    mixed = open_dataset("/parquet")
+    assert mixed["total"] == 32001
+    assert mixed["rows"][0][0] == "0"
+    assert connection.downloads == ["/parquet/records.jsonl"]
+    assert worker.page({"page": 320}, cancel, progress)["rows"] == [["32000", "last"]]
+
+
+def test_sftp_listing_contains_unsupported_files_and_links():
+    class SFTP:
+        def normalize(self, path):
+            return "/datasets"
+
+        def listdir_attr(self, path):
+            return [
+                SimpleNamespace(filename=name, st_mode=mode, st_size=0)
+                for name, mode in [("README.txt", stat.S_IFREG), ("data.JSONL", stat.S_IFREG),
+                                   ("nested", stat.S_IFDIR), ("link", stat.S_IFLNK)]
+            ]
+
+    entries = {entry["name"]: entry for entry in list_remote(SFTP(), ".")["entries"]}
+    assert entries["README.txt"]["format"] == ""
+    assert entries["data.JSONL"]["format"] == "jsonl"
+    assert entries["nested"]["directory"]
+    assert entries["link"]["link"]

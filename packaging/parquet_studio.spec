@@ -9,10 +9,7 @@ analysis = Analysis(
     [str(root / "scripts" / "frozen_entry.py")],
     pathex=[str(src)],
     binaries=[],
-    datas=[(str(src / "parquet_studio" / "qml"), "parquet_studio/qml")]
-          + [(str(src / "parquet_studio" / name), "parquet_studio/_remote")
-             for name in ("dataset.py", "remote_worker.py")]
-          + copy_metadata("parquet-studio"),
+    datas=[(str(src / "parquet_studio" / "qml"), "parquet_studio/qml")] + copy_metadata("parquet-studio"),
     hiddenimports=["_duckdb", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickControls2",
                    "PySide6.QtMultimedia", "PySide6.QtNetwork"] + collect_submodules("duckdb"),
     excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6.QtWebEngineCore",

@@ -1,15 +1,17 @@
-"""SSH authentication, SFTP browser and on-demand audio file transfer."""
+"""SSH authentication and read-only SFTP browsing and transfers."""
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import hashlib
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PureWindowsPath
 import posixpath
+import shutil
 import stat
 from threading import Event
 
-import paramiko
+from .dataset import dataset_format
 
 
 class UnknownHost(Exception):
@@ -22,7 +24,7 @@ def fingerprint(key):
     return "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
 
 
-class HostPolicy(paramiko.MissingHostKeyPolicy):
+class HostPolicy:
     def __init__(self, known_hosts: Path, approved: str):
         self.known_hosts, self.approved = known_hosts, approved
 
@@ -38,7 +40,11 @@ class HostPolicy(paramiko.MissingHostKeyPolicy):
 
 def ssh_config():
     path = Path.home() / ".ssh" / "config"
-    return paramiko.SSHConfig.from_path(str(path)) if path.exists() else None
+    if path.exists():
+        from paramiko import SSHConfig
+
+        return SSHConfig.from_path(str(path))
+    return None
 
 
 def system_profiles():
@@ -57,12 +63,14 @@ def system_profiles():
             continue
         result.append({"id": "", "name": alias + " (OpenSSH)", "host": d.get("hostname", alias),
                        "port": port, "user": d.get("user", ""), "key": keys[0] if keys else "",
-                       "path": ".", "alias": alias, "python": "python3"})
+                       "path": ".", "alias": alias})
     return result
 
 
 def connect(profile: dict, password: str, known_hosts: Path, approved=""):
-    client = paramiko.SSHClient()
+    from paramiko import SSHClient
+
+    client = SSHClient()
     client.load_system_host_keys()
     user_hosts = Path.home() / ".ssh" / "known_hosts"
     if user_hosts.is_file():
@@ -113,9 +121,6 @@ class SSHConnection:
         transport = self.client.get_transport()
         return transport is not None and transport.is_active() and transport.is_authenticated()
 
-    def open_session(self):
-        return self.client.get_transport().open_session(timeout=20)
-
     @property
     def sftp(self):
         if self._sftp is not None and self._sftp.get_channel().closed:
@@ -137,18 +142,16 @@ class SSHConnection:
             self.client.close()
 
 
-def is_parquet(name):
-    return PurePosixPath(name).suffix.lower() in {".parquet", ".pq"}
-
-
 def list_remote(sftp, path):
     path = sftp.normalize(path or ".")
     entries = []
     for attr in sftp.listdir_attr(path):
-        directory = stat.S_ISDIR(attr.st_mode or 0)
-        if directory or (stat.S_ISREG(attr.st_mode or 0) and is_parquet(attr.filename)):
-            entries.append({"name": attr.filename, "path": posixpath.join(path, attr.filename),
-                            "directory": directory, "size": attr.st_size or 0})
+        mode = attr.st_mode or 0
+        directory, link = stat.S_ISDIR(mode), stat.S_ISLNK(mode)
+        file_format = dataset_format(attr.filename) if stat.S_ISREG(mode) or link else ""
+        entries.append({"name": attr.filename, "path": posixpath.join(path, attr.filename),
+                        "directory": directory, "link": link, "format": file_format,
+                        "size": attr.st_size or 0})
     return {"path": path, "parent": posixpath.dirname(path.rstrip("/")) or "/",
             "entries": sorted(entries, key=lambda a: (not a["directory"], a["name"].casefold()))}
 
@@ -156,6 +159,112 @@ def list_remote(sftp, path):
 def _check(cancel: Event):
     if cancel.is_set():
         raise InterruptedError("Operation cancelled.")
+
+
+def _cache_component(name):
+    if not name or name in {".", ".."} or "/" in name or "\x00" in name:
+        raise ValueError(f"Invalid remote path component: {name!r}")
+    if os.name == "nt" and (PureWindowsPath(name).is_reserved() or name.endswith((".", " "))
+                            or any(c in name for c in '\\:*?"<>|') or any(ord(c) < 32 for c in name)):
+        raise ValueError(f"Cannot cache this remote name on the local filesystem: {name!r}")
+    return name
+
+
+@dataclass(frozen=True)
+class RemoteFile:
+    path: str
+    parts: tuple[str, ...]
+    format: str
+    size: int
+    mtime: int | None
+
+
+def _remote_file(path, parts, file_format, attr):
+    if attr.st_size is None or attr.st_size < 0:
+        raise OSError(f"The SFTP server did not report a valid file size: {path}")
+    return RemoteFile(path, parts, file_format, attr.st_size, getattr(attr, "st_mtime", None))
+
+
+def _listed_datasets(sftp, root, cancel):
+    pending = [(root, ())]
+    while pending:
+        directory, parent = pending.pop()
+        _check(cancel)
+        for attr in sftp.listdir_attr(directory):
+            _check(cancel)
+            name, mode = attr.filename, attr.st_mode or 0
+            if name in {".", ".."}:
+                continue
+            file_format = dataset_format(name) if stat.S_ISREG(mode) else ""
+            if not (stat.S_ISDIR(mode) or file_format):
+                continue
+            if not name or "/" in name or "\x00" in name:
+                raise ValueError(f"Invalid remote path component: {name!r}")
+            remote = posixpath.join(directory, name)
+            parts = (*parent, name)
+            if stat.S_ISDIR(mode):
+                pending.append((remote, parts))
+            else:
+                yield _remote_file(remote, parts, file_format, attr)
+
+
+def remote_datasets(sftp, path, cancel):
+    path = path or "."
+    requested_format = dataset_format(path)
+    if path.startswith("~/"):
+        path = posixpath.join(sftp.normalize("."), path[2:])
+    remote_path = sftp.normalize(path)
+    attr = sftp.stat(remote_path)
+    directory = stat.S_ISDIR(attr.st_mode or 0)
+    if directory:
+        files = sorted(_listed_datasets(sftp, remote_path, cancel), key=lambda file: file.path)
+    elif stat.S_ISREG(attr.st_mode or 0) and (requested_format or dataset_format(remote_path)):
+        file_format = requested_format or dataset_format(remote_path)
+        files = [_remote_file(remote_path, ("dataset." + file_format,), file_format, attr)]
+    else:
+        raise ValueError("Select a Parquet or JSONL file, or a remote directory.")
+    if not files:
+        raise ValueError("The remote directory contains no Parquet or JSONL files.")
+    return remote_path, remote_path if directory else posixpath.dirname(remote_path), files
+
+
+def download_jsonl(sftp, files, remote_base, destination, cancel, progress):
+    """Stage JSONL files in a private local directory, preserving relative paths."""
+    total = sum(file.size for file in files)
+    if total > shutil.disk_usage(destination).free:
+        raise OSError(f"Not enough local disk space to cache the dataset ({total:,} bytes required).")
+
+    partitions = [_cache_component(part) for part in remote_base.split("/")
+                  if (separator := part.partition("="))[0] and separator[2]]
+    local_base = destination.joinpath(*partitions)
+    transferred = 0
+    last_percent = 0
+    message = f"Downloading {len(files):,} JSONL file(s) over SFTP..."
+    progress(message, 0)
+    cached = []
+    for file in files:
+        _check(cancel)
+        local = local_base.joinpath(*map(_cache_component, file.parts))
+        local.parent.mkdir(parents=True, exist_ok=True)
+
+        def update(received, _total):
+            nonlocal last_percent
+            _check(cancel)
+            if received > file.size:
+                raise OSError(f"Remote dataset file grew during transfer: {file.path}")
+            percent = (transferred + received) * 100 // total if total else 0
+            if percent > last_percent:
+                last_percent = percent
+                progress(message, percent / 100)
+
+        with local.open("xb") as output:
+            received = sftp.getfo(file.path, output, callback=update, max_concurrent_prefetch_requests=32)
+        if received != file.size:
+            raise OSError(f"Remote dataset file changed during transfer: {file.path}")
+        transferred += received
+        cached.append(str(local))
+    _check(cancel)
+    return cached
 
 
 def fetch_audio(sftp, dataset_path: str, relative: str, destination: Path, cancel: Event):

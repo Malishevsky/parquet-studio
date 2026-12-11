@@ -57,7 +57,7 @@ class Backend(QObject):
     hostApprovalRequested = Signal(str)
     datasetOpened = Signal()
     audioReady = Signal(str)
-    arrayReady = Signal(str, str)
+    valueReady = Signal(str, str)
     downloadReady = Signal(str)
     rowLoaded = Signal()
     completed = Signal(object)
@@ -71,6 +71,7 @@ class Backend(QObject):
         self.model = TableModel()
         self._columns, self._details, self._entries = [], [], []
         self._profiles = []
+        self._system_profiles = None
         self._title, self._remote_path, self._remote_parent = "", ".", "/"
         self._total, self._count, self._file_count, self._file_size = 0, 0, 0, 0
         self._page, self._size = 0, 100
@@ -103,14 +104,21 @@ class Backend(QObject):
 
     def _refresh_profiles(self):
         saved = self.settings.data["profiles"]
-        try:
-            imported = system_profiles()
-        except Exception as exc:
-            imported = []
-            self._status = f"OpenSSH config could not be read: {exc}"
         aliases = {p.get("alias") for p in saved if p.get("alias")}
+        imported = self._system_profiles or []
         self._profiles = [*saved, *[p for p in imported if p.get("alias") not in aliases]]
         self.profilesChanged.emit()
+
+    @Slot()
+    def loadSSHProfiles(self):
+        if self._system_profiles is not None:
+            return
+
+        def loaded(profiles):
+            self._system_profiles = profiles
+            self._refresh_profiles()
+
+        self._start(lambda *_: system_profiles(), loaded)
 
     def _start(self, operation, callback, approved=""):
         if self._busy or self._closing:
@@ -279,7 +287,9 @@ class Backend(QObject):
     def openRemote(self, payload, password, path):
         profile = self._profile(payload)
         if profile is not None:
-            self._start(lambda approved, cancel, progress: self.service.open_remote(profile, password, path, approved, cancel, progress), lambda r: self._opened(r, profile))
+            self._start(lambda approved, cancel, progress:
+                        self.service.open_remote(profile, password, path, approved, cancel, progress),
+                        lambda r: self._opened(r, profile))
 
     @Slot(str)
     def query(self, payload):
@@ -304,9 +314,9 @@ class Backend(QObject):
         self._start(lambda approved, cancel, progress: self.service.audio(column, approved, cancel, progress), lambda p: self.audioReady.emit(QUrl.fromLocalFile(p).toString()))
 
     @Slot(str)
-    def showArray(self, column):
+    def showValue(self, column):
         self._start(lambda _, cancel, progress: self.service.show(column, cancel, progress),
-                    lambda result: self.arrayReady.emit(result["name"], result["text"]))
+                    lambda result: self.valueReady.emit(result["title"], result["text"]))
 
     @Slot(str, QUrl)
     def downloadAudio(self, column, url):

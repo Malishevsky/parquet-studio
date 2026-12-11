@@ -162,37 +162,34 @@ def test_binary_shape_metadata(tmp_path):
         d.close()
 
 
-def test_real_worker_metadata_and_explicit_value(dataset):
+def test_jsonl_schema_filter_and_nested_value(tmp_path):
     import json
-    import subprocess
-    import sys
-    from parquet_studio.remote import BOOTSTRAP, sources
-    p = subprocess.Popen([sys.executable, "-u", "-c", BOOTSTRAP], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+    path = tmp_path / "records.NDJSON"
+    records = [{"id": i, "text": "0001", "payload": {"name": "Привет", "items": [1, 2]},
+                "labels": ["a", "b"], **({"late": 5} if i == 19 else {})} for i in range(20)]
+    path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+    d = Dataset(path)
     try:
-        def exchange(payload):
-            p.stdin.write(json.dumps(payload) + "\n")
-            p.stdin.flush()
-            line = p.stdout.readline()
-            assert line, "Worker exited"
-            result = json.loads(line)
-            assert result["ok"], result
-            return result["result"]
-        assert exchange(sources()) == "parquet-studio-rpc-v1"
-        metadata, first_page = exchange({"op": "open", "path": str(dataset.path), "first_page": True})
-        assert metadata["total"] == 30
-        assert first_page == exchange({"op": "page", "options": {}})
-        page = exchange({"op": "page", "options": {"size": 10}})
-        key = page["keys"][0]
-        metadata = exchange({"op": "detail", "key": key})
-        assert metadata["embedding"] == "Array shape=(1,)"
-        assert isinstance(metadata["audio"], str)
-        assert exchange({"op": "value", "key": key, "column": "embedding", "action": "show"}) == [0]
-        assert exchange({"op": "value", "key": key, "column": "audio", "action": "play"})["bytes"]["__ps_binary_v1__"]
-        exchange({"op": "close"})
-        p.wait(timeout=10)
-        assert p.returncode == 0
+        result = d.page(search="0001", search_column="text", page=1, size=10)
+        assert result["count"] == 20
+        assert d.detail(result["keys"][0])["id"] == 10
+        assert d.detail(result["keys"][-1])["late"] == 5
+        assert json.loads(d.value(result["keys"][0], "payload", "show")) == records[0]["payload"]
+        assert d.value(result["keys"][0], "labels", "show") == ["a", "b"]
     finally:
-        if p.poll() is None:
-            p.kill()
-            p.wait(timeout=10)
+        d.close()
+
+
+def test_mixed_dataset_directory(tmp_path):
+    (tmp_path / "records.jsonl").write_text('{"id":2,"note":"json"}\n', encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("ignore", encoding="utf-8")
+    with duckdb.connect() as db:
+        db.execute(f"COPY (SELECT 1 AS id) TO '{(tmp_path / 'records.parquet').as_posix()}' (FORMAT PARQUET)")
+    d = Dataset(tmp_path)
+    try:
+        result = d.page(sort_column="id", descending=True)
+        assert len(d.files) == 2
+        assert result["rows"] == [["2", "json"], ["1", "NULL"]]
+    finally:
+        d.close()

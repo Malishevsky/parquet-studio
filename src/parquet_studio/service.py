@@ -1,17 +1,24 @@
-"""Worker-owned state. Payloads are retrieved only for explicit user actions."""
+"""Worker-owned dataset state and local cache lifetime."""
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
 from pathlib import Path
 import shutil
 import tempfile
 
-from paramiko import SSHException
-
 from .arrays import format_array
 from .audio import audio_candidate, audio_payload, format_detail, local_audio
-from .dataset import Dataset, is_array_column, is_audio_column
-from .remote import RemoteDataset
-from .ssh import SSHConnection, fetch_audio, list_remote
+from .dataset import Dataset, has_json_preview, is_array_column, is_audio_column
+from .ssh import SSHConnection, download_jsonl, fetch_audio, list_remote, remote_datasets
+
+
+@dataclass
+class RemoteSource:
+    connection: SSHConnection
+    path: str
+    cache: tempfile.TemporaryDirectory | None
+    filesystem: object | None
 
 
 class Service:
@@ -19,16 +26,15 @@ class Service:
         self.settings = settings
         self.dataset = None
         self._ssh = None
+        self._remote = None
         self.keys = []
         self.current_detail = {}
         self.current_key = None
         self.audio_dir = None
 
-    def _require(self, cancel=None):
+    def _require(self):
         if self.dataset is None:
             raise ValueError("Open a dataset first.")
-        if isinstance(self.dataset, RemoteDataset) and cancel is not None:
-            self.dataset.set_cancel(cancel)
         return self.dataset
 
     def _snapshot(self, dataset, result):
@@ -36,15 +42,26 @@ class Service:
                 "fileCount": len(dataset.files), "fileSize": dataset.size}
 
     def _dataset_connection(self):
-        return self.dataset.connection if isinstance(self.dataset, RemoteDataset) else None
+        return self._remote.connection if self._remote else None
 
-    def _replace(self, new, snapshot):
-        old_connection = self._dataset_connection()
-        if self.dataset:
-            self.dataset.close()
-        self.dataset = new
-        if old_connection is not None and old_connection is not self._ssh:
-            old_connection.close()
+    def _close_dataset(self):
+        remote, self._remote = self._remote, None
+        dataset, self.dataset = self.dataset, None
+        try:
+            if dataset:
+                dataset.close()
+        finally:
+            if remote:
+                try:
+                    if remote.cache is not None:
+                        remote.cache.cleanup()
+                finally:
+                    if remote.connection is not self._ssh:
+                        remote.connection.close()
+
+    def _replace(self, new, snapshot, remote=None):
+        self._close_dataset()
+        self.dataset, self._remote = new, remote
         self.keys, self.current_detail, self.current_key = snapshot["keys"], {}, None
         return snapshot
 
@@ -54,6 +71,8 @@ class Service:
             previous.close()
 
     def _remote_operation(self, profile, password, approved, cancel, progress, operation, status):
+        from paramiko import SSHException
+
         def run(connection):
             if cancel.is_set():
                 raise InterruptedError("Operation cancelled.")
@@ -80,19 +99,28 @@ class Service:
         self._set_connection(connection)
         return run(connection)
 
-    def open_local(self, path, cancel, progress):
-        progress("Reading Parquet schema...", -1)
-        dataset = Dataset(path)
+    def _open_dataset(self, path, cancel, progress, remote=None, **options):
+        progress("Reading dataset schema...", -1)
+        dataset = None
         try:
+            dataset = Dataset(path, **options)
             snapshot = self._snapshot(dataset, dataset.page())
             if cancel.is_set(): raise InterruptedError("Operation cancelled.")
-            snapshot["path"] = str(dataset.path)
-            return self._replace(dataset, snapshot)
+            snapshot["path"] = remote.path if remote else str(dataset.path)
+            return self._replace(dataset, snapshot, remote)
         except BaseException:
-            dataset.close()
+            if dataset is not None:
+                dataset.close()
+            if cancel.is_set():
+                raise InterruptedError("Operation cancelled.") from None
             raise
 
+    def open_local(self, path, cancel, progress):
+        return self._open_dataset(path, cancel, progress)
+
     def browse(self, profile, password, path, approved, cancel, progress):
+        from paramiko import SSHException
+
         def browse(connection):
             try:
                 result = list_remote(connection.sftp, path)
@@ -107,25 +135,57 @@ class Service:
                                       browse, "Reading remote directory...")
 
     def open_remote(self, profile, password, path, approved, cancel, progress):
+        from paramiko import SSHException
+
         def open_dataset(connection):
-            dataset = RemoteDataset(connection, cancel)
+            cache = None
             try:
-                first_page = dataset.open(profile.get("python") or "python3", path)
-                snapshot = self._snapshot(dataset, first_page)
-                if cancel.is_set():
-                    raise InterruptedError("Operation cancelled.")
-                snapshot["path"] = dataset.path
-                return self._replace(dataset, snapshot)
+                try:
+                    remote_path, remote_base, files = remote_datasets(connection.sftp, path, cancel)
+                    jsonl = [file for file in files if file.format == "jsonl"]
+                    cached_jsonl = []
+                    if jsonl:
+                        cache = tempfile.TemporaryDirectory(prefix="dataset-", dir=self.settings.cache)
+                        cached_jsonl = download_jsonl(connection.sftp, jsonl, remote_base,
+                                                     Path(cache.name), cancel, progress)
+                except InterruptedError:
+                    connection.reset_sftp()
+                    raise
+                except TimeoutError as exc:
+                    connection.reset_sftp()
+                    raise SSHException("Timed out downloading the remote dataset.") from exc
+                parquet = [file for file in files if file.format == "parquet"]
+                filesystem, parquet_paths = None, []
+                if parquet:
+                    from .sftp_filesystem import SFTPFilesystem
+
+                    filesystem = SFTPFilesystem(connection, parquet, cancel)
+                    parquet_paths = filesystem.paths()
+                remote = RemoteSource(connection, remote_path, cache, filesystem)
+                return self._open_dataset(remote_path, cancel, progress, remote,
+                                          parquet=parquet_paths, jsonl=cached_jsonl,
+                                          file_size=sum(file.size for file in files), filesystem=filesystem)
             except BaseException:
-                dataset.close()
+                if cache is not None:
+                    cache.cleanup()
                 raise
 
         return self._remote_operation(profile, password, approved, cancel, progress,
-                                      open_dataset, "Starting read-only query worker over SSH...")
+                                      open_dataset, "Checking remote dataset files...")
+
+    def _query(self, cancel, method, *args, **kwargs):
+        if self._remote and self._remote.filesystem is not None:
+            self._remote.filesystem.cancel = cancel
+        try:
+            return method(*args, **kwargs)
+        except Exception:
+            if cancel.is_set():
+                raise InterruptedError("Operation cancelled.") from None
+            raise
 
     def page(self, options, cancel, progress):
         progress("Running query (metadata only)...", -1)
-        result = self._require(cancel).page(**options)
+        result = self._query(cancel, self._require().page, **options)
         if cancel.is_set(): raise InterruptedError("Operation cancelled.")
         self.keys, self.current_detail, self.current_key = result["keys"], {}, None
         return result
@@ -133,34 +193,42 @@ class Service:
     def detail(self, row, cancel, progress):
         progress("Reading row metadata...", -1)
         if not 0 <= row < len(self.keys): raise ValueError("Select a row on the current page.")
-        dataset = self._require(cancel)
+        dataset = self._require()
         key = self.keys[row]
-        result = dataset.detail(key)
+        result = self._query(cancel, dataset.detail, key)
         if cancel.is_set(): raise InterruptedError("Operation cancelled.")
         self.current_detail, self.current_key = result, key
         fields = []
         for c in dataset.columns:
             value = result[c.name]
             lazy = c.kind in {"array", "struct", "binary", "map"}
-            show = is_array_column(c, dataset.by_name)
-            audio = is_audio_column(c) or (c.kind == "binary" and not show) or (not lazy and audio_candidate(c.name, value))
+            array = is_array_column(c, dataset.by_name)
+            show = ("Show array" if array else "Show JSON" if has_json_preview(c) else "") if value != "NULL" else ""
+            audio = is_audio_column(c) or (c.kind == "binary" and not array) or (not lazy and audio_candidate(c.name, value))
             fields.append({"name": c.name, "type": c.type, "text": format_detail(value),
-                           "audio": audio and value != "NULL", "show": show and value != "NULL"})
+                           "audio": audio and value != "NULL", "show": show})
         return fields
 
     def _value(self, column, action, cancel):
         if self.current_key is None or column not in self.current_detail:
             raise ValueError("Select a row first.")
-        return self._require(cancel).value(self.current_key, column, action)
+        return self._query(cancel, self._require().value, self.current_key, column, action)
 
     def show(self, column, cancel, progress):
-        progress("Loading selected array only...", -1)
-        dataset = self._require(cancel)
-        if not is_array_column(dataset.by_name[column], dataset.by_name):
-            raise ValueError("Select an array/tensor field.")
+        progress("Loading selected value...", -1)
+        dataset = self._require()
+        c = dataset.by_name[column]
+        array = is_array_column(c, dataset.by_name)
         value = self._value(column, "show", cancel)
         if cancel.is_set(): raise InterruptedError("Operation cancelled.")
-        return {"name": column, "text": format_array(value, dataset.by_name[column].type)}
+        if array:
+            return {"title": f"Array: {column}", "text": format_array(value, c.type)}
+        text = value or "null"
+        try:
+            text = json.dumps(json.loads(text), ensure_ascii=False, indent=2)
+        except ValueError:
+            pass
+        return {"title": f"JSON: {column}", "text": text[:24000]}
 
     def audio(self, column, approved, cancel, progress, destination=None):
         progress("Loading selected audio only...", -1)
@@ -171,13 +239,13 @@ class Service:
         try:
             mode, path = audio_payload(value, output)
             if mode == "reference":
-                if isinstance(self.dataset, RemoteDataset):
+                if self._remote:
                     dest = output / ("audio" + Path(path).suffix.lower())
-                    dataset = self._require(cancel)
+                    remote = self._remote
                     try:
-                        path = fetch_audio(dataset.connection.sftp, dataset.path, path, dest, cancel)
+                        path = fetch_audio(remote.connection.sftp, remote.path, path, dest, cancel)
                     except (InterruptedError, TimeoutError):
-                        dataset.connection.reset_sftp()
+                        remote.connection.reset_sftp()
                         raise
                 else:
                     path = local_audio(self.dataset.path, path)
@@ -197,18 +265,11 @@ class Service:
             raise
 
     def close(self):
-        connection = self._dataset_connection()
-        cached_connection, self._ssh = self._ssh, None
         try:
-            if self.dataset:
-                self.dataset.close()
+            self._close_dataset()
         finally:
-            self.dataset = None
             try:
-                if cached_connection is not None:
-                    cached_connection.close()
+                self._set_connection(None)
             finally:
-                if connection is not None and connection is not cached_connection:
-                    connection.close()
                 if self.audio_dir:
                     shutil.rmtree(self.audio_dir, ignore_errors=True)

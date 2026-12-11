@@ -7,12 +7,10 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QTimer, QUrl, qInstallMessageHandler
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QUrl, qInstallMessageHandler
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
-# Explicit imports allow PyInstaller's Qt hooks to collect runtime QML and multimedia plugins.
-from PySide6 import QtMultimedia, QtQuick  # noqa: F401
 
 from . import __version__
 from .backend import Backend
@@ -21,7 +19,7 @@ from .settings import Settings
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Parquet Studio")
-    parser.add_argument("path", nargs="?", help="Local Parquet file or directory")
+    parser.add_argument("path", nargs="?", help="Local Parquet or JSONL file or directory")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--smoke-test", action="store_true", help="Load QML and exit automatically")
     args = parser.parse_args(argv)
@@ -77,7 +75,7 @@ def main(argv=None):
         for root in engine.rootObjects():
             root.close()
         engine.deleteLater()
-        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         backend.shutdown()
         qInstallMessageHandler(None)
 

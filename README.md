@@ -4,11 +4,11 @@
 
 Parquet Studio is a read-only application designed for machine learning engineers, data scientists, and researchers working with text, embeddings, tensors, audio, and multimodal datasets. It is built with Python, PySide6 (Qt Quick/QML), DuckDB, NumPy, and Paramiko.
 
-The application targets Windows, Linux, and macOS. Remote queries run directly on the SSH server, so you can explore large datasets without downloading entire Parquet files or transferring heavy fields unnecessarily.
+The application targets Windows, Linux, and macOS. DuckDB runs locally and reads remote Parquet files in byte ranges over SFTP. Remote JSONL files are downloaded to a temporary local cache.
 
 ## Features
 
-- **Local and remote datasets:** open individual `.parquet` or `.pq` files, directories, and sharded datasets, including Hive-partitioned datasets and schema unions by column name.
+- **Local and remote datasets:** open Parquet (`.parquet`, `.pq`) and newline-delimited JSON (`.jsonl`, `.ndjson`) files and directories. Use **Show JSON** to inspect nested objects. Parquet supports Hive partitions and schema unions by column name.
 - **SSH browser:** navigate remote directories, search filenames, import host aliases from `~/.ssh/config`, save connections, and reopen recently accessed datasets.
 - **Interactive data grid:** paginated, virtualized table, configurable page size, column sorting, and matching row counts.
 - **Advanced filtering:** combine multiple filters by numeric value, text length, byte size, array dimensions, element count, audio sample count, or supported audio duration metrics.
@@ -69,26 +69,23 @@ Supported representations include:
 
 Playback uses Qt Multimedia. PCM arrays are converted to WAV on demand. A selected recording may be cached temporarily for repeated playback, avoiding an additional transfer.
 
-> **Performance guarantee:** The lazy-loading design prevents heavy audio and array payloads from being returned to the client before an explicit request. DuckDB may still read and decode Parquet pages on the machine hosting the dataset to calculate lengths, sizes, shapes, or filter metrics. This is not a guarantee of zero physical disk reads. The SSH implementation does not fall back to downloading entire Parquet files.
+Opening remote Parquet starts by reading file metadata and the ranges required by the first page. The application keeps a bounded block cache in memory for repeated reads. Search, sorting, and complex previews can require additional ranges. Files referenced by an audio field are transferred when requested.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
     UI[PySide6 / QML desktop interface] --> C[Dataset controller]
-    C --> L[Local query engine]
-    C --> S[SSH connection]
-    S --> W[Temporary remote Python worker]
-    L --> D1[DuckDB]
-    W --> D2[DuckDB]
-    D1 --> P1[Local Parquet datasets]
-    D2 --> P2[Remote Parquet datasets]
-    S --> F[SFTP file browser and on-demand external audio]
+    C --> D[Local DuckDB]
+    C --> S[SSH and SFTP]
+    S --> F[Remote datasets and referenced audio]
+    S --> T[Temporary JSONL cache]
+    D --> S
+    D --> T
+    D --> P[Local datasets]
 ```
 
-Local datasets are queried with DuckDB inside the application process. For remote datasets, the application launches a temporary Python worker through SSH and communicates with it using a JSON-lines RPC protocol. Filtering, sorting, pagination, and metadata calculations are performed on the server.
-
-SFTP is used for remote file navigation and explicitly requested external audio downloads. No permanent server-side service or additional API port is required.
+Filtering, sorting, pagination, and metadata calculations run locally. Remote Parquet queries and directory navigation reuse the SSH connection. SFTP directory navigation lists entries without transferring file contents.
 
 ## Getting Started
 
@@ -97,7 +94,7 @@ SFTP is used for remote file navigation and explicitly requested external audio 
 - Python 3.11–3.13 (Python 3.12 is used by the build and CI workflows).
 - [uv](https://docs.astral.sh/uv/) for dependency management and packaging.
 - Windows, Linux, or macOS with a supported Qt runtime.
-- For remote access: an SSH server that allows command execution, with Python and DuckDB installed.
+- For remote access: an SSH server with SFTP. Remote JSONL also needs local disk space for the selected files.
 
 Install uv on Windows:
 
@@ -140,24 +137,17 @@ uv run parquet-studio demo.parquet
 
 ## Connecting to a Remote Dataset over SSH
 
-The remote server requires Python with DuckDB `>=1.3,<2`. If DuckDB is not available in the server's default Python environment, create a dedicated environment on a POSIX server with uv:
-
-```bash
-uv venv --python 3.12 ~/.local/share/parquet-studio-env
-uv pip install --python ~/.local/share/parquet-studio-env/bin/python 'duckdb>=1.3,<2'
-```
-
 In Parquet Studio:
 
 1. Select **Open → SSH / SFTP → New connection**, or choose a saved/imported host.
-2. Enter the hostname, username, port, optional private key, and remote Python executable. Use `python3` if DuckDB is already installed, or `~/.local/share/parquet-studio-env/bin/python` for the environment above.
+2. Enter the hostname, username, port, and optional private key.
 3. Authenticate using your SSH agent, private key, or password. Verify the host key fingerprint on the first connection.
-4. Enter a remote path, click **Browse**, select a file or directory, and choose **Open selected file / directory**.
-5. The connection profile is saved after a successful dataset opening. You can also save it manually using **Save profile**.
+4. Enter a remote path, click **Browse**, select a file or directory, and choose **Open selected file / directory**. Turn on **Show all files** to include the rest of the folder contents in the listing.
+5. Opening a folder includes its supported dataset files recursively. Parquet is read in ranges as needed, and JSONL is downloaded before opening. The connection profile is saved after a successful open.
 
 Passwords and private-key passphrases are not stored in the configuration file.
 
-The current remote worker requires a POSIX shell and SSH command execution. SFTP-only accounts are not sufficient for remote queries. ProxyJump, ProxyCommand, and interactive MFA are not directly supported in this version. A trusted, separately configured direct tunnel may be used where appropriate.
+SFTP-only accounts are supported. ProxyJump, ProxyCommand, and interactive MFA are not directly supported in this version. A trusted, separately configured direct tunnel may be used where appropriate.
 
 ## Exploring a Dataset
 
@@ -295,7 +285,6 @@ The directory contains `config.json`, `known_hosts`, and `application.log`. Conf
       "port": 22,
       "user": "ml",
       "key": "~/.ssh/id_ed25519",
-      "python": "python3",
       "path": "/data/datasets",
       "alias": ""
     }
@@ -304,7 +293,7 @@ The directory contains `config.json`, `known_hosts`, and `application.log`. Conf
 }
 ```
 
-The application is read-only. SSH host keys are verified, changed known keys are rejected, and credentials are not persisted or logged. The temporary remote worker runs with the SSH user's existing permissions. Dataset paths and query parameters are passed through the RPC protocol rather than interpolated into shell commands.
+The application opens remote files with read-only SFTP operations. SSH host keys are verified, changed known keys are rejected, and credentials are not persisted or logged. Temporary JSONL copies are removed when another dataset replaces them or when the application closes normally.
 
 External audio paths are restricted to the dataset directory, including resolved symbolic links. Pickled NumPy objects and arbitrary code from datasets are not executed. Temporary audio files are created only after explicit user actions and removed during normal shutdown; files may remain following an abnormal termination.
 
@@ -330,9 +319,8 @@ parquet-studio/
 │   ├── backend.py              # Qt models and background workers
 │   ├── dataset.py              # DuckDB queries and metadata
 │   ├── service.py              # Dataset and session controller
-│   ├── remote.py               # SSH RPC client
-│   ├── remote_worker.py        # Server-side query worker
 │   ├── ssh.py                  # SSH authentication and SFTP
+│   ├── sftp_filesystem.py      # Ranged Parquet reads and memory cache
 │   ├── arrays.py               # Safe NumPy array inspection
 │   ├── audio.py                # Audio handling and conversion
 │   └── settings.py             # Profiles and history
@@ -352,15 +340,15 @@ uv run python scripts/make_demo.py --output demo.parquet
 uv run python -m parquet_studio --smoke-test demo.parquet
 ```
 
-The test suite covers query filtering and pagination, array shape inference, ragged arrays, safe NPY decoding, lazy payload transfer, SSH host key verification, audio processing, and persistent settings. The smoke test initializes the QML interface using offscreen software rendering and checks dataset opening and row selection. A local subprocess test exercises the remote query worker without requiring a live SSH server.
+The test suite covers query filtering and pagination, array shape inference, ragged arrays, safe NPY decoding, SFTP session reuse and ranged reads, cache cleanup, audio processing, and persistent settings. The smoke test initializes the QML interface using offscreen software rendering and checks dataset opening and row selection.
 
 ## Current Limitations and Build Status
 
 - The initial source archive passed 12 available tests; two dependency-dependent test modules were skipped. A Python wheel and source distribution were built offline.
 - Full DuckDB, Paramiko, PySide6/QML, and frozen executable integration tests still need to run with all dependencies available. Windows installers and live SSH integration have not yet been verified in the initial Linux build environment. See [VERIFICATION.md](VERIFICATION.md) for details.
-- A remote POSIX Python environment with DuckDB and SSH execution permissions is required for server-side queries.
+- Remote Parquet needs an active connection for uncached data. Queries that scan most of the dataset can transfer a large share of its contents. Remote JSONL needs disk space for its local copy.
 - Binary array shapes are only available before retrieval if separately exposed as metadata. Native array metadata may require reading Parquet pages at the dataset host.
-- Individual embedded binary payloads are limited to 256 MiB; remote JSON responses are limited to 384 MiB. Explicitly loading large arrays may consume substantial memory.
+- Individual embedded audio and binary array payloads are limited to 256 MiB. Explicitly loading large arrays may consume substantial memory.
 - Audio codec availability depends on the platform's Qt Multimedia backend.
 - The initial archive does not contain `uv.lock`; create and commit it before relying on locked dependency builds.
 - The application does not edit datasets. Reopen datasets that have been modified externally.

@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
-import QtMultimedia
 
 ApplicationWindow {
     id: win
@@ -52,7 +51,12 @@ ApplicationWindow {
         }
         return choices
     }
-    function stopAudio() { player.stop(); player.source = "" }
+    function stopAudio() {
+        if (audioLoader.item) {
+            audioLoader.item.stop()
+            audioLoader.item.source = ""
+        }
+    }
     function runQuery(page, useCurrentControls) {
         if (!hasData || backend.busy) return
         if (useCurrentControls) {
@@ -83,8 +87,8 @@ ApplicationWindow {
 
     FileDialog {
         id: fileDialog
-        title: "Open Parquet file"
-        nameFilters: ["Parquet datasets (*.parquet *.pq)", "All files (*)"]
+        title: "Open dataset file"
+        nameFilters: ["Supported datasets (*.parquet *.pq *.jsonl *.ndjson)", "All files (*)"]
         onAccepted: backend.openLocal(selectedFile)
     }
     FileDialog {
@@ -189,12 +193,12 @@ ApplicationWindow {
         property string profileId: ""
         property string profileAlias: ""
         function setKey(path) { keyField.text = path }
-        function profile() { return {id:profileId, alias:profileAlias, name:profileName.text, host:hostField.text, port:portField.text, user:userField.text, key:keyField.text, path:pathField.text, python:pythonField.text} }
+        function profile() { return {id:profileId, alias:profileAlias, name:profileName.text, host:hostField.text, port:portField.text, user:userField.text, key:keyField.text, path:pathField.text} }
         function loadProfile(p, path) {
             profileId = p.id || ""; profileAlias = p.alias || ""
             profileName.text = p.name || ""; hostField.text = p.host || ""
             portField.text = String(p.port || 22); userField.text = p.user || ""
-            keyField.text = p.key || ""; passField.text = ""; pythonField.text = p.python || "python3"
+            keyField.text = p.key || ""; passField.text = ""
             backend.resetRemoteBrowser()
             pathField.text = path || p.path || "."; remoteSearch.text = ""
         }
@@ -209,6 +213,7 @@ ApplicationWindow {
         function openPath(path) {
             backend.openRemote(JSON.stringify(profile()), passField.text, path)
         }
+        onOpened: backend.loadSSHProfiles()
         onClosed: passField.text = ""
         contentItem: ColumnLayout {
             spacing: 10
@@ -246,12 +251,9 @@ ApplicationWindow {
                 Label { text: "Private key" }
                 RowLayout { Layout.fillWidth: true; TextField { id: keyField; placeholderText: "Optional (agent / default keys)"; Layout.fillWidth: true }
                     Button { text: "..."; onClicked: keyDialog.open() } }
-                Label { text: "Remote Python" }
-                TextField { id: pythonField; placeholderText: "python3 or /path/to/venv/bin/python"; text: "python3"; Layout.fillWidth: true; Layout.columnSpan: 3 }
                 Label { text: "Password / passphrase" }
                 TextField { id: passField; echoMode: TextInput.Password; placeholderText: "Session only"; Layout.fillWidth: true }
             }
-            Label { text: "Uses OpenSSH profiles, known_hosts and SSH agent. Remote Python must have DuckDB installed. Passwords are never saved."; color: "#92a2b9"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             Rectangle { Layout.fillWidth: true; height: 1; color: "#344153" }
             RowLayout {
                 Layout.fillWidth: true
@@ -259,27 +261,54 @@ ApplicationWindow {
                 TextField { id: pathField; Layout.fillWidth: true; placeholderText: "Remote file or directory"; enabled: !backend.busy; onAccepted: sshDialog.browse(text) }
                 Button { text: "Browse"; enabled: !backend.busy && hostField.text.trim().length > 0; onClicked: sshDialog.browse(pathField.text) }
             }
-            TextField { id: remoteSearch; Layout.fillWidth: true; placeholderText: "Filter remote file and directory names" }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: "#92a2b9"
+                text: "Parquet is read over SFTP as needed. JSONL is downloaded to a temporary local cache."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                TextField { id: remoteSearch; Layout.fillWidth: true; placeholderText: "Filter files and folders by name" }
+                CheckBox { id: showAllFiles; text: "Show all files" }
+            }
             ListView {
                 id: remoteList
                 Layout.fillWidth: true; Layout.fillHeight: true; clip: true
-                model: Array.from(backend.remoteEntries).filter(function(p) { return p.name.toLowerCase().indexOf(remoteSearch.text.toLowerCase()) >= 0 })
+                model: {
+                    let search = remoteSearch.text.toLowerCase()
+                    return Array.from(backend.remoteEntries).filter(function(entry) {
+                        return (showAllFiles.checked || entry.directory || entry.format)
+                            && entry.name.toLowerCase().includes(search)
+                    })
+                }
                 ScrollBar.vertical: ScrollBar {}
                 delegate: ItemDelegate {
+                    id: remoteEntry
                     required property var modelData
                     width: ListView.view.width; height: 38; enabled: !backend.busy
                     highlighted: pathField.text === modelData.path
+                    function activate() {
+                        if (modelData.directory || (modelData.link && !modelData.format)) sshDialog.browse(modelData.path)
+                        else if (modelData.format) sshDialog.openPath(modelData.path)
+                    }
                     contentItem: RowLayout {
-                        Label { text: modelData.directory ? "DIR" : "PQ"; font.pixelSize: 11; color: modelData.directory ? "#e4b46c" : "#71b9ff"; Layout.preferredWidth: 40 }
+                        Label {
+                            text: modelData.directory ? "DIR" : modelData.link ? "LINK" : modelData.format === "jsonl" ? "JSONL" : modelData.format ? "PQ" : "FILE"
+                            font.pixelSize: 11; color: modelData.directory ? "#e4b46c" : "#71b9ff"; Layout.preferredWidth: 40
+                        }
                         Label { Layout.fillWidth: true; text: modelData.name; textFormat: Text.PlainText; elide: Text.ElideMiddle }
                         Label { text: modelData.directory ? "" : win.humanBytes(modelData.size); color: "#92a2b9" }
-                        ToolButton { text: modelData.directory ? "Browse" : "Open"; onClicked: { if (modelData.directory) sshDialog.browse(modelData.path); else sshDialog.openPath(modelData.path) } }
+                        ToolButton {
+                            visible: modelData.directory || modelData.link || !!modelData.format
+                            text: modelData.directory || !modelData.format ? "Browse" : "Open"
+                            onClicked: remoteEntry.activate()
+                        }
                     }
                     onClicked: pathField.text = modelData.path
-                    onDoubleClicked: { if (modelData.directory) sshDialog.browse(modelData.path); else sshDialog.openPath(modelData.path) }
+                    onDoubleClicked: activate()
                 }
             }
-            Label { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: "#92a2b9"; text: "Opening a directory downloads its Parquet files recursively to a temporary local cache. Audio references are fetched on demand." }
             RowLayout {
                 Layout.fillWidth: true
                 Label { text: backend.status; Layout.fillWidth: true; elide: Text.ElideRight; visible: backend.busy }
@@ -290,11 +319,16 @@ ApplicationWindow {
         }
     }
 
-    AudioOutput { id: audioOutput; volume: volumeSlider.value }
-    MediaPlayer {
-        id: player
-        audioOutput: audioOutput
-        onErrorOccurred: function(error, errorString) { errorText.text = "Audio playback: " + errorString; errorDialog.open() }
+    Loader {
+        id: audioLoader
+        onLoaded: {
+            item.volume = Qt.binding(function() { return volumeSlider.value })
+            item.play()
+        }
+    }
+    Connections {
+        target: audioLoader.item
+        function onPlaybackFailed(message) { errorText.text = "Audio playback: " + message; errorDialog.open() }
     }
     Connections {
         target: backend
@@ -303,8 +337,15 @@ ApplicationWindow {
         function onDatasetOpened() { sshDialog.close(); win.resetControls(); table.contentX = 0; table.contentY = 0 }
         function onRemoteChanged() { if (sshDialog.opened && backend.remoteEntries.length >= 0) pathField.text = backend.remotePath }
         function onDetailsChanged() { if (backend.details.length === 0) { win.selectedRow = -1; win.stopAudio() } }
-        function onAudioReady(url) { player.source = url; player.play() }
-        function onArrayReady(name, text) { arrayDialog.title = "Array: " + name; arrayText.text = text; arrayDialog.open() }
+        function onAudioReady(url) {
+            if (audioLoader.item) {
+                audioLoader.item.source = url
+                audioLoader.item.play()
+            } else {
+                audioLoader.setSource("AudioPlayback.qml", {source: url})
+            }
+        }
+        function onValueReady(title, text) { arrayDialog.title = title; arrayText.text = text; arrayDialog.open() }
         function onDownloadReady(path) { downloadText.text = path; downloadDialog.open() }
     }
 
@@ -319,7 +360,7 @@ ApplicationWindow {
                 onClicked: openMenu.open()
                 Menu {
                     id: openMenu
-                    MenuItem { text: "Local Parquet file"; onTriggered: fileDialog.open() }
+                    MenuItem { text: "Local dataset file"; onTriggered: fileDialog.open() }
                     MenuItem { text: "Local dataset directory"; onTriggered: folderDialog.open() }
                     MenuItem { text: "SSH / SFTP"; onTriggered: sshDialog.prepare({}, "") }
                     MenuSeparator {}
@@ -470,7 +511,7 @@ ApplicationWindow {
                             }
                             RowLayout {
                                 Layout.fillWidth: true
-                                Button { text: "Show array"; visible: modelData.show; enabled: !backend.busy; onClicked: backend.showArray(modelData.name) }
+                                Button { text: modelData.show; visible: text !== ""; enabled: !backend.busy; onClicked: backend.showValue(modelData.name) }
                                 Button { text: "Play audio"; visible: modelData.audio; enabled: !backend.busy; onClicked: { win.stopAudio(); backend.playAudio(modelData.name) } }
                                 Button { text: "Download"; visible: modelData.audio; enabled: !backend.busy; onClicked: { audioSaveDialog.columnName = modelData.name; audioSaveDialog.open() } }
                             }
@@ -478,11 +519,21 @@ ApplicationWindow {
                         }
                     }
                     Label { text: "AUDIO PLAYER"; color: "#8fc5ff"; font.bold: true }
-                    Slider { id: seek; Layout.fillWidth: true; from: 0; to: Math.max(1, player.duration); value: player.position; enabled: player.seekable; onMoved: player.position = value }
-                    Label { text: Math.floor(player.position / 1000) + " s / " + Math.floor(player.duration / 1000) + " s"; color: "#92a2b9" }
+                    Slider {
+                        id: seek; Layout.fillWidth: true; from: 0
+                        to: audioLoader.item ? Math.max(1, audioLoader.item.duration) : 1
+                        value: audioLoader.item ? audioLoader.item.position : 0
+                        enabled: !!audioLoader.item && audioLoader.item.seekable
+                        onMoved: audioLoader.item.position = value
+                    }
+                    Label { text: audioLoader.item ? Math.floor(audioLoader.item.position / 1000) + " s / " + Math.floor(audioLoader.item.duration / 1000) + " s" : "0 s / 0 s"; color: "#92a2b9" }
                     RowLayout {
-                        Button { text: player.playbackState === MediaPlayer.PlayingState ? "Pause" : "Play"; enabled: player.source.toString() !== ""; onClicked: { if (player.playbackState === MediaPlayer.PlayingState) player.pause(); else player.play() } }
-                        Button { text: "Stop"; enabled: player.source.toString() !== ""; onClicked: player.stop() }
+                        Button {
+                            text: audioLoader.item && audioLoader.item.playing ? "Pause" : "Play"
+                            enabled: !!audioLoader.item && audioLoader.item.source.toString() !== ""
+                            onClicked: { if (audioLoader.item.playing) audioLoader.item.pause(); else audioLoader.item.play() }
+                        }
+                        Button { text: "Stop"; enabled: !!audioLoader.item && audioLoader.item.source.toString() !== ""; onClicked: audioLoader.item.stop() }
                         Label { text: "Volume"; color: "#92a2b9" }
                         Slider { id: volumeSlider; from: 0; to: 1; value: 0.7; Layout.fillWidth: true }
                     }
@@ -495,7 +546,7 @@ ApplicationWindow {
                 anchors.centerIn: parent; width: Math.min(parent.width - 40, 610); spacing: 16
                 Label { text: "Explore your datasets"; font.pixelSize: 34; font.bold: true; color: "#ecf1f8"; Layout.alignment: Qt.AlignHCenter }
                 Label { text: "Parquet Studio"; color: "#8fc5ff"; font.pixelSize: 18; Layout.alignment: Qt.AlignHCenter }
-                Label { text: "Open local or remote Parquet files, search text, inspect arrays and listen to embedded audio. Your datasets remain read-only."; Layout.fillWidth: true; wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter; color: "#a9bad0" }
+                Label { text: "Open local or remote Parquet and JSONL files, search text, inspect arrays and listen to audio."; Layout.fillWidth: true; wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter; color: "#a9bad0" }
                 RowLayout {
                     Layout.alignment: Qt.AlignHCenter; spacing: 12
                     Button { text: "Open local file"; highlighted: true; enabled: !backend.busy; onClicked: fileDialog.open() }

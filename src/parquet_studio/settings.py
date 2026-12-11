@@ -43,7 +43,7 @@ class Settings:
             Path(temp).unlink(missing_ok=True)
 
     def save_profile(self, profile: dict) -> dict:
-        fields = ("id", "name", "host", "port", "user", "key", "path", "alias", "python")
+        fields = ("id", "name", "host", "port", "user", "key", "path", "alias")
         clean = {k: profile.get(k, "") for k in fields}
         clean["id"] = clean["id"] or uuid4().hex
         clean["name"] = clean["name"] or clean["host"]

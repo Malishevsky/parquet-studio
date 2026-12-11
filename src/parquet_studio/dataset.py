@@ -7,9 +7,6 @@ from pathlib import Path
 import re
 from typing import Any
 
-import duckdb
-
-
 def ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -181,7 +178,14 @@ def is_array_column(c: Column, columns: dict[str, Column]) -> bool:
         return True
     if c.kind == "binary":
         return shape_metadata(c, columns) is not None or any(x in c.name.casefold() for x in ("numpy", "npy", "embedding", "tensor", "array", "features"))
-    return c.kind == "struct" and (c.field("array", "values", "tensor", "data") is not None or shape_metadata(c, columns) is not None)
+    if c.kind != "struct":
+        return False
+    data = c.field("array", "values", "tensor", "data")
+    return bool((data and kind_of(data[1]) in {"array", "binary"}) or shape_metadata(c, columns))
+
+
+def has_json_preview(c: Column) -> bool:
+    return c.type == "JSON" or (c.kind in {"struct", "map"} and not is_audio_column(c))
 
 
 def preview_expr(c: Column, columns: dict[str, Column] | None = None) -> str:
@@ -207,15 +211,24 @@ def preview_expr(c: Column, columns: dict[str, Column] | None = None) -> str:
     return f"CASE WHEN {q} IS NULL THEN 'NULL' ELSE {body} END"
 
 
-def parquet_files(path: Path) -> list[str]:
+def dataset_format(path: str | Path) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix in {".parquet", ".pq"}:
+        return "parquet"
+    if suffix in {".jsonl", ".ndjson"}:
+        return "jsonl"
+    return ""
+
+
+def dataset_files(path: Path) -> list[str]:
     path = path.expanduser().resolve(strict=True)
-    if path.is_file() and path.suffix.lower() in {".parquet", ".pq"}:
+    if path.is_file() and dataset_format(path):
         return [str(path)]
     if path.is_dir():
-        files = sorted(str(p) for p in path.rglob("*") if p.is_file() and p.suffix.lower() in {".parquet", ".pq"})
+        files = sorted(str(p) for p in path.rglob("*") if dataset_format(p) and p.is_file())
         if files:
             return files
-    raise ValueError("Select a .parquet/.pq file or a directory containing Parquet files.")
+    raise ValueError("Select a Parquet or JSONL file, or a directory containing supported datasets.")
 
 
 def hive_partitioning_enabled(files: list[str]) -> bool:
@@ -236,17 +249,37 @@ def hive_partitioning_enabled(files: list[str]) -> bool:
 
 
 class Dataset:
-    def __init__(self, path: str | Path):
-        self.path = Path(path).expanduser().resolve()
-        self.files = parquet_files(self.path)
+    def __init__(self, path: str | Path, *, parquet=None, jsonl=None, file_size=None, filesystem=None):
+        import duckdb
+
+        self.path = Path(path)
+        if parquet is None and jsonl is None:
+            self.path = self.path.expanduser().resolve()
+            self.files = dataset_files(self.path)
+            parquet = [file for file in self.files if dataset_format(file) == "parquet"]
+            jsonl = [file for file in self.files if dataset_format(file) == "jsonl"]
+        else:
+            self.files = sorted([*parquet, *jsonl])
+        self._has_remote_parquet = filesystem is not None
         self.db = duckdb.connect(":memory:")
         try:
+            if filesystem is not None:
+                # All reads share the same SFTP channel.
+                self.db.execute("SET threads = 1")
+                self.db.register_filesystem(filesystem)
             self.db.execute("SET preserve_insertion_order = true")
             self.db.execute("SET autoinstall_known_extensions = false")
             self.db.execute("SET autoload_known_extensions = false")
             scan_options = {"union_by_name": True,
-                            "hive_partitioning": hive_partitioning_enabled(self.files)}
-            self.db.read_parquet(self.files, **scan_options).create_view("raw_data")
+                            "hive_partitioning": hive_partitioning_enabled(parquet)}
+            if parquet:
+                self.db.read_parquet(parquet, **scan_options).create_view("raw_parquet")
+            if jsonl:
+                self.db.read_json(jsonl, format="newline_delimited", union_by_name=True,
+                                  sample_size=-1, convert_strings_to_integers=False).create_view("raw_jsonl")
+            sources = [f"SELECT * FROM {name}" for name, files in
+                       (("raw_parquet", parquet), ("raw_jsonl", jsonl)) if files]
+            self.db.execute("CREATE VIEW raw_data AS " + " UNION ALL BY NAME ".join(sources))
             raw = self.db.execute("DESCRIBE raw_data").fetchall()
             self.columns = []
             for name, t, *_ in raw:
@@ -265,7 +298,7 @@ class Dataset:
                 return base
             self.file_key = unused("__ps_file")
             self.row_key = unused("__ps_row")
-            self._physical_keys = not {"filename", "file_row_number"}.intersection(used)
+            self._physical_keys = not jsonl and not {"filename", "file_row_number"}.intersection(used)
             if self._physical_keys:
                 self.db.read_parquet(self.files, **scan_options, filename=True,
                                      file_row_number=True).create_view("keyed_data")
@@ -276,8 +309,14 @@ class Dataset:
                 self.db.execute("SET threads = 1")
                 self.db.execute(f"CREATE VIEW dataset AS SELECT *, '' AS {ident(self.file_key)}, "
                                 f"row_number() OVER () AS {ident(self.row_key)} FROM raw_data")
-            self.total = self.db.execute("SELECT count(*) FROM raw_data").fetchone()[0]
-            self.size = sum(Path(p).stat().st_size for p in self.files)
+            self._remote_counts = None
+            if filesystem is not None and self._physical_keys:
+                counts = self.db.execute("SELECT file_name, num_rows FROM parquet_file_metadata(?)", [parquet]).fetchall()
+                self._remote_counts = sorted(counts)
+                self.total = sum(count for _, count in counts)
+            else:
+                self.total = self.db.execute("SELECT count(*) FROM raw_data").fetchone()[0]
+            self.size = sum(Path(p).stat().st_size for p in self.files) if file_size is None else file_size
             self._count_cache: tuple[Any, int] | None = None
         except BaseException:
             self.db.close()
@@ -344,11 +383,21 @@ class Dataset:
             self._count_cache = (cache_key, count)
         page = max(0, min(int(page), max(0, (count - 1) // size)))
         offset = page * size
+        file_key, row_key = ident(self.file_key), ident(self.row_key)
+        previews = [preview_expr(c, self.by_name) for c in self.columns]
+        select = "SELECT " + ", ".join([file_key, row_key, *previews]) + " FROM dataset"
+        if self._remote_counts is not None and not where and not sort_column:
+            rows = self._remote_page(select, file_key, row_key, offset, size)
+            return self._page_result(rows, count, page, size)
+        if self._has_remote_parquet and not self._physical_keys and not where and not sort_column:
+            # The fallback view assigns sequential keys in insertion order on one thread.
+            rows = self.db.execute(select + " LIMIT ? OFFSET ?", [size, offset]).fetchall()
+            return self._page_result(rows, count, page, size)
+
         limit = " LIMIT ? OFFSET ?"
         if not where and not sort_column and self._physical_keys and len(self.files) == 1:
             # The physical row numbers already match the original order in one file.
             # A bounded scan avoids sorting and computing previews for skipped rows.
-            row_key = ident(self.row_key)
             where = f" WHERE {row_key} >= ? AND {row_key} < ?"
             params = [offset, offset + size]
             limit = ""
@@ -367,10 +416,28 @@ class Dataset:
             else:
                 expr = ident(c.name)
             order.append(expr + (" DESC" if descending else " ASC") + " NULLS LAST")
-        order.extend([ident(self.file_key), ident(self.row_key)])
-        sql = ("SELECT " + ", ".join([ident(self.file_key), ident(self.row_key)] + [preview_expr(c, self.by_name) for c in self.columns])
-               + " FROM dataset" + where + " ORDER BY " + ", ".join(order) + limit)
+        order.extend([file_key, row_key])
+        sql = select + where + " ORDER BY " + ", ".join(order) + limit
         rows = self.db.execute(sql, [*params, size, offset] if limit else params).fetchall()
+        return self._page_result(rows, count, page, size)
+
+    def _remote_page(self, select, file_key, row_key, offset, size):
+        sql = (f"{select} WHERE {file_key} = ? AND {row_key} >= ? AND {row_key} < ? "
+               f"ORDER BY {row_key}")
+        rows = []
+        for file, count in self._remote_counts:
+            if offset >= count:
+                offset -= count
+                continue
+            end = min(count, offset + size - len(rows))
+            rows.extend(self.db.execute(sql, [file, offset, end]).fetchall())
+            if len(rows) >= size:
+                break
+            offset = 0
+        return rows
+
+    @staticmethod
+    def _page_result(rows, count, page, size):
         return {"rows": [list(r[2:]) for r in rows], "keys": [r[:2] for r in rows],
                 "count": count, "page": page, "size": size}
 
@@ -396,7 +463,9 @@ class Dataset:
             raise ValueError("A payload requires an explicit Show, Play, or Download action.")
         c = self._column(column)
         if action == "show" and not is_array_column(c, self.by_name):
-            raise ValueError("Only array/tensor fields support Show.")
+            if has_json_preview(c):
+                return self._row(key, [f"left(CAST(to_json({ident(c.name)}) AS VARCHAR), 12000)"])[0]
+            raise ValueError("Select an array, tensor, or JSON value.")
         if action != "show" and is_array_column(c, self.by_name):
             raise ValueError("Array/tensor payloads require Show.")
         if action == "show" and c.kind == "binary":
