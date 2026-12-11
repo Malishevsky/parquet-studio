@@ -28,7 +28,7 @@ def generate(path):
     try:
         db.execute("""CREATE TABLE sample(id BIGINT, name VARCHAR, text VARCHAR, language VARCHAR,
                    score DOUBLE, embedding FLOAT[], tags VARCHAR[], audio STRUCT(bytes BLOB, path VARCHAR),
-                   waveform STRUCT(array FLOAT[], sampling_rate INTEGER), payload BLOB,
+                   waveform STRUCT("array" FLOAT[], sampling_rate INTEGER), payload BLOB,
                    matrix FLOAT[][], numpy_blob BLOB, numpy_blob_shape INTEGER[], numpy_blob_dtype VARCHAR)""")
         samples = [
             ("sample_en.wav", "Hello! This is an English audio sample.", "en"),
