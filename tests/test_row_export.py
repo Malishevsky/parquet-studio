@@ -9,6 +9,7 @@ from zipfile import ZipFile
 import duckdb
 import pytest
 
+from parquet_studio.audio import OutsideAudioDirectory
 from parquet_studio.service import Service
 from parquet_studio.row_export import save_record
 
@@ -27,12 +28,13 @@ def test_plain_record_download_is_complete_and_does_not_overwrite(worker, tmp_pa
     cancel, progress = Event(), lambda *_: None
     worker.open_local(dataset, cancel, progress)
 
-    first = worker.export_record(0, 1, tmp_path, cancel, progress)
-    second = worker.export_record(0, 1, tmp_path, cancel, progress)
+    chosen = tmp_path / "my-record.json"
+    first = worker.export_record(0, chosen, cancel, progress)
     path = Path(first["path"])
-    assert path.suffix == ".json"
+    assert path == chosen
     assert json.loads(path.read_text(encoding="utf-8")) == {"id": 7, "text": text}
-    assert second["path"] != first["path"]
+    with pytest.raises(FileExistsError):
+        worker.export_record(0, chosen, cancel, progress)
 
 
 def test_parquet_record_download_archives_arrays_and_audio(worker, tmp_path):
@@ -50,9 +52,9 @@ def test_parquet_record_download_archives_arrays_and_audio(worker, tmp_path):
 
     cancel, progress = Event(), lambda *_: None
     worker.open_local(dataset, cancel, progress)
-    result = worker.export_record(0, 1, tmp_path, cancel, progress)
+    result = worker.export_record(0, tmp_path / "custom.json", cancel, progress)
     assert not result["missing_audio"]
-    assert Path(result["path"]).suffix == ".zip"
+    assert Path(result["path"]) == tmp_path / "custom.zip"
     with ZipFile(result["path"]) as archive:
         record = json.loads(archive.read("record.json"))
         assert record["id"] == 11 and record["vector"] == [1, 2, 3]
@@ -62,6 +64,40 @@ def test_parquet_record_download_archives_arrays_and_audio(worker, tmp_path):
         assert record["audio"]["bytes"]["file"] == audio["audio"]["file"]
         with wave.open(io.BytesIO(archive.read(audio["audio"]["file"])), "rb") as file:
             assert file.getnframes() == 100
+    worker.detail(0, cancel, progress)
+    with wave.open(worker.audio("name", "", cancel, progress), "rb") as file:
+        assert file.getnframes() == 100
+
+
+def test_jsonl_audio_accepts_pcm_with_a_separate_sample_rate(worker, tmp_path):
+    dataset = tmp_path / "source.jsonl"
+    dataset.write_text('{"audio": [0.0, 0.1, 0.2], "sampling_rate": 8000}\n', encoding="utf-8")
+    cancel, progress = Event(), lambda *_: None
+    worker.open_local(dataset, cancel, progress)
+    assert worker.detail(0, cancel, progress)[0]["audio"]
+    with wave.open(worker.audio("audio", "", cancel, progress), "rb") as file:
+        assert (file.getnframes(), file.getframerate()) == (3, 8000)
+
+
+def test_audio_in_a_sibling_folder_can_be_approved_for_the_current_dataset(worker, tmp_path):
+    annotations = tmp_path / "annotations"
+    annotations.mkdir()
+    media = tmp_path / "media"
+    media.mkdir()
+    clip = media / "clip.wav"
+    clip.write_bytes(b"test audio data")
+    dataset = annotations / "source.jsonl"
+    dataset.write_text(json.dumps({"audio": str(clip)}), encoding="utf-8")
+    cancel, progress = Event(), lambda *_: None
+    worker.open_local(dataset, cancel, progress)
+    worker.detail(0, cancel, progress)
+    with pytest.raises(OutsideAudioDirectory) as failure:
+        worker.audio("audio", "", cancel, progress)
+    assert Path(failure.value.directory) == media
+    assert Path(worker.audio("audio", str(media), cancel, progress)) == clip
+    result = worker.export_record(0, tmp_path / "saved", cancel, progress)
+    with ZipFile(result["path"]) as archive:
+        assert archive.read("audio/001.wav") == clip.read_bytes()
 
 
 def test_cancelled_archive_leaves_no_partial_file(tmp_path):
@@ -74,6 +110,6 @@ def test_cancelled_archive_leaves_no_partial_file(tmp_path):
         return audio
 
     with pytest.raises(InterruptedError):
-        save_record(tmp_path, "sample", 1, {"audio": "input.wav"}, {"audio"},
+        save_record(tmp_path / "sample", {"audio": "input.wav"}, {"audio"},
                     cancel_during_audio, cancel, lambda *_: None)
     assert list(tmp_path.iterdir()) == [audio]

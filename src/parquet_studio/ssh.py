@@ -15,6 +15,7 @@ from threading import Event, Thread
 import time
 
 from .dataset import dataset_format
+from .audio import OutsideAudioDirectory
 
 
 class UnknownHost(Exception):
@@ -186,7 +187,7 @@ class SSHConnection:
         _check(cancel)
         if self.sftp_ready:
             return self._sftp
-        from paramiko import SFTPClient
+        from .sftp_transport import DatasetSFTPClient
 
         self.reset_sftp()
         channel = None
@@ -201,7 +202,7 @@ class SSHConnection:
             try:
                 channel.settimeout(20)
                 channel.invoke_subsystem("sftp")
-                return SFTPClient(channel)
+                return DatasetSFTPClient(channel)
             except BaseException:
                 close_channel()
                 raise
@@ -367,14 +368,15 @@ def download_jsonl(sftp, files, remote_base, destination, cancel, progress):
     return cached
 
 
-def fetch_audio(sftp, base: str, reference: str, destination: Path, cancel: Event, origin=""):
+def fetch_audio(sftp, base: str, reference: str, destination: Path, cancel: Event, origin="", approved=()):
     folders = [posixpath.dirname(origin), base] if origin else [base]
     for folder in dict.fromkeys(folders):
         _check(cancel)
         try:
             path = sftp.normalize(posixpath.join(folder, reference))
-            if posixpath.commonpath([base, path]) != base:
-                raise ValueError("Audio path points outside the dataset directory.")
+            if posixpath.commonpath([base, path]) != base and not any(
+                    posixpath.commonpath([folder, path]) == folder for folder in approved):
+                raise OutsideAudioDirectory(path, posixpath.dirname(path))
             attr = sftp.stat(path)
         except FileNotFoundError:
             continue

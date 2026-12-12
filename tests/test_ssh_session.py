@@ -8,10 +8,12 @@ from types import SimpleNamespace
 import wave
 from zipfile import ZipFile
 
-from paramiko import SSHException
+from paramiko import Message, SSHException
+from paramiko.sftp import CMD_DATA, CMD_READ
 import pytest
 
 from parquet_studio import service, ssh
+from parquet_studio.sftp_transport import DatasetSFTPClient
 from parquet_studio.ssh import list_remote
 
 
@@ -84,18 +86,13 @@ def session(monkeypatch, tmp_path):
         def open(self, path, mode):
             assert mode == "rb"
             source = (root / path.lstrip("/")).open("rb")
-            used = False
+            return SimpleNamespace(path=path, source=source, close=source.close)
 
-            def readv(parts, **_):
-                nonlocal used
-                assert not used
-                used = True
-                for offset, length in parts:
-                    self.ranges.append((path, offset, length))
-                    source.seek(offset)
-                    yield source.read(length)
-
-            return SimpleNamespace(readv=readv, close=source.close)
+        def read_ranges(self, handle, parts):
+            for offset, length in parts:
+                self.ranges.append((handle.path, offset, length))
+                handle.source.seek(offset)
+                yield handle.source.read(length)
 
     monkeypatch.setattr(service, "SSHConnection", Connection)
     worker = service.Service(SimpleNamespace(known_hosts=tmp_path / "known_hosts", cache=cache))
@@ -260,7 +257,7 @@ def test_jsonl_audio_reference_starts_in_the_rows_shard(session):
     clip = worker.audio("recording", "", cancel, progress)
     assert Path(clip).read_bytes() == b"shard audio"
     assert connections[0].downloads[-1] == "/second/clip.wav"
-    result = worker.export_record(0, 1, shard.parent.parent, cancel, progress)
+    result = worker.export_record(0, shard.parent.parent / "record.zip", cancel, progress)
     with ZipFile(result["path"]) as archive:
         audio = json.loads(archive.read("audio.json"))
         assert archive.read(audio["recording"]["file"]) == b"shard audio"
@@ -317,3 +314,25 @@ def test_history_reuses_a_matching_password_authenticated_session(monkeypatch, t
     assert connection.matches(profile, None)
     assert not connection.matches(profile, "")
     assert not connection.matches({**profile, "user": "another"}, None)
+
+
+def test_sftp_batch_handles_out_of_order_replies():
+    client = object.__new__(DatasetSFTPClient)
+    pending = []
+
+    def request(recipient, kind, handle, offset, length):
+        assert kind == CMD_READ and handle == b"handle"
+        request_id = len(pending)
+        pending.append((recipient, request_id, offset, length))
+        return request_id
+
+    def response():
+        recipient, request_id, offset, length = pending.pop()
+        message = Message()
+        message.add_string(bytes([offset // 1024]) * length)
+        recipient._async_response(CMD_DATA, Message(message.asbytes()), request_id)
+
+    client._async_request = request
+    client._read_response = response
+    handle = SimpleNamespace(handle=b"handle")
+    assert list(client.read_ranges(handle, [(1024, 12), (2048, 8)])) == [b"\x01" * 12, b"\x02" * 8]

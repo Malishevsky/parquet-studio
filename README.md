@@ -157,7 +157,7 @@ Open a local file, local directory, remote dataset, or an entry in **Recent**. U
 
 The table supports page sizes from 25 to 500 rows. Select a row to inspect its lightweight metadata. Use **Show array**, **Play audio**, or **Download** to explicitly request a heavy field.
 
-Use **Download** in the **Record** column to save a complete row. A scalar row is saved as JSON. Rows with audio, arrays, or binary values are saved as ZIP archives. Each archive contains `record.json` with the full row. Audio and binary files are included as separate entries, and `audio.json` lists audio files and any references that could not be resolved. Native arrays remain in `record.json`.
+Use **Download** in the **Record** column and choose a file name in **Save as**. A scalar row is saved as JSON. Rows with audio, arrays, or binary values are saved as ZIP archives. Each archive contains `record.json` with the full row. Audio and binary files are included as separate entries, and `audio.json` lists audio files and any references that could not be resolved. Native arrays remain in `record.json`.
 
 ### Available filter metrics
 
@@ -299,7 +299,7 @@ The directory contains `config.json`, `known_hosts`, and `application.log`. Conf
 
 The application opens remote files with read-only SFTP operations. SSH host keys are verified, changed known keys are rejected, and credentials are not persisted or logged. Temporary JSONL copies are removed when another dataset replaces them or when the application closes normally.
 
-External audio paths are restricted to the dataset directory, including resolved symbolic links. Pickled NumPy objects and arbitrary code from datasets are not executed. Temporary audio files are created only after explicit user actions and removed during normal shutdown; files may remain following an abnormal termination.
+Audio references inside the dataset directory are resolved directly. Playing or exporting audio from another directory requires confirmation for that directory, including when a symbolic link points outside the dataset. These permissions last while the dataset is open. Pickled NumPy objects and arbitrary code from datasets are not executed. Temporary audio files are removed during normal shutdown.
 
 ## Project Structure
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any
+
+from .audio import AUDIO_PATH_FIELDS
 
 def ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
@@ -163,7 +165,14 @@ def shape_metadata(c: Column, columns: dict[str, Column]) -> str | None:
     return None
 
 
-def is_audio_column(c: Column) -> bool:
+def sample_rate_column(c: Column, columns: dict[str, Column]) -> str | None:
+    if c.kind != "array" or c.name.casefold() not in {"audio", "waveform", "samples", "pcm", "audio_samples"}:
+        return None
+    names = {name.casefold(): name for name, column in columns.items() if column.kind == "number"}
+    return next((names[name] for name in ("sampling_rate", "sample_rate", "audio_sample_rate") if name in names), None)
+
+
+def is_audio_column(c: Column, columns: dict[str, Column] | None = None) -> bool:
     name = c.name.casefold()
     if c.kind == "struct":
         return (c.field("sampling_rate", "sample_rate") is not None and c.field("array", "samples", "waveform") is not None
@@ -172,13 +181,15 @@ def is_audio_column(c: Column) -> bool:
                 or any(x in name for x in ("audio", "waveform", "speech", "sound")))
     if c.kind == "binary":
         return any(x in name for x in ("audio", "waveform", "speech", "sound", "wav", "mp3"))
+    if c.kind == "array":
+        return bool(columns and sample_rate_column(c, columns))
     return c.kind == "text" and name in {
         "audio", "audio_data", "audio_bytes", "audio_base64", "audio_b64", "wav", "mp3", "flac",
     }
 
 
 def is_array_column(c: Column, columns: dict[str, Column]) -> bool:
-    if is_audio_column(c):
+    if is_audio_column(c, columns):
         return False
     if c.kind == "array":
         return True
@@ -196,7 +207,7 @@ def has_json_preview(c: Column) -> bool:
 
 def preview_expr(c: Column, columns: dict[str, Column] | None = None, *, defer_payloads=False) -> str:
     if defer_payloads:
-        if is_audio_column(c):
+        if is_audio_column(c, columns):
             return "'Audio (on demand)'"
         if c.kind in {"array", "binary", "struct", "map"}:
             return f"'{c.kind.capitalize()} (on demand)'"
@@ -281,7 +292,7 @@ class Dataset:
             self.db.execute("SET preserve_insertion_order = true")
             self.db.execute("SET autoinstall_known_extensions = false")
             self.db.execute("SET autoload_known_extensions = false")
-            scan_options = {"union_by_name": True,
+            scan_options = {"union_by_name": len(parquet) > 1,
                             "hive_partitioning": hive_partitioning_enabled(parquet)}
             if parquet:
                 self.db.read_parquet(parquet, **scan_options).create_view("raw_parquet")
@@ -292,15 +303,13 @@ class Dataset:
             sources = [f"SELECT * FROM {name}" for name, files in
                        (("raw_parquet", parquet), ("raw_jsonl", jsonl)) if files]
             self.db.execute("CREATE VIEW raw_data AS " + " UNION ALL BY NAME ".join(sources))
-            raw = self.db.execute("DESCRIBE raw_data").fetchall()
+            raw = self.db.sql("SELECT * FROM raw_data LIMIT 0")
             self.columns = []
-            for name, t, *_ in raw:
-                fields = ()
-                if kind_of(t) == "struct":
-                    # DuckDB's type object gives exact nested field names/types without parsing SQL.
-                    rel = self.db.sql(f"SELECT {ident(name)} FROM raw_data LIMIT 0")
-                    fields = tuple((n, str(typ)) for n, typ in rel.types[0].children)
-                self.columns.append(Column(name, t, kind_of(t), fields))
+            for name, sql_type in zip(raw.columns, raw.types, strict=True):
+                type_name = str(sql_type)
+                kind = kind_of(type_name)
+                fields = tuple((n, str(t)) for n, t in sql_type.children) if kind == "struct" else ()
+                self.columns.append(Column(name, type_name, kind, fields))
             self.by_name = {c.name: c for c in self.columns}
             used = {c.name.casefold() for c in self.columns}
             def unused(base):
@@ -479,7 +488,8 @@ class Dataset:
     def detail(self, key: tuple) -> dict:
         """Inspect scalar fields and metadata, never materialize complex payloads."""
         expressions = [preview_expr(c, self.by_name, defer_payloads=self._has_remote_parquet)
-                       if c.kind in {"array", "struct", "binary", "map"} or (self._has_remote_parquet and is_audio_column(c))
+                       if c.kind in {"array", "struct", "binary", "map"}
+                       or (self._has_remote_parquet and is_audio_column(c, self.by_name))
                        else (f"left(CAST({ident(c.name)} AS VARCHAR), 12000)" if c.kind == "text" else ident(c.name))
                        for c in self.columns]
         return dict(zip(self.by_name, self._row(key, expressions)))
@@ -488,6 +498,21 @@ class Dataset:
         values = self._row(key, [ident(c.name) for c in self.columns])
         return {c.name: json.loads(value) if c.type == "JSON" and value is not None else value
                 for c, value in zip(self.columns, values, strict=True)}
+
+    def matching_audio_column(self, key, column, reference):
+        candidates = [(c.name, field_sql(c, AUDIO_PATH_FIELDS)) for c in self.columns
+                      if c.name != column and c.kind == "struct" and is_audio_column(c, self.by_name)]
+        paths = [(name, field[0]) for name, field in candidates if field]
+        if not paths:
+            return None
+        references = self._row(key, [expression for _, expression in paths])
+        matches = [name for (name, _), path in zip(paths, references, strict=True) if path == reference]
+        if matches:
+            return matches[0]
+        filename = PurePosixPath(reference.replace("\\", "/")).name
+        matches = [name for (name, _), path in zip(paths, references, strict=True)
+                   if isinstance(path, str) and PurePosixPath(path.replace("\\", "/")).name == filename]
+        return matches[0] if len(matches) == 1 else None
 
     def value(self, key: tuple, column: str, action: str):
         """Explicit, single-column payload retrieval (Show / Play / Download)."""
@@ -500,6 +525,9 @@ class Dataset:
             raise ValueError("Select an array, tensor, or JSON value.")
         if action != "show" and is_array_column(c, self.by_name):
             raise ValueError("Array/tensor payloads require Show.")
+        if action != "show" and (rate := sample_rate_column(c, self.by_name)):
+            samples, sample_rate = self._row(key, [ident(c.name), ident(rate)])
+            return {"samples": samples, "sample_rate": sample_rate}
         if action == "show" and c.kind == "binary":
             shape = self.by_name.get(c.name + "_shape") or self.by_name.get(c.name + "_dimensions")
             dtype = self.by_name.get(c.name + "_dtype")

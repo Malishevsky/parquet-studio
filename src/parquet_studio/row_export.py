@@ -10,7 +10,7 @@ import re
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .audio import get_value
+from .audio import OutsideAudioDirectory, get_value
 
 
 def _check(cancel):
@@ -24,22 +24,26 @@ def _contains_payload(value):
     return isinstance(value, dict) and any(_contains_payload(child) for child in value.values())
 
 
-def _open_destination(directory, name, suffix):
-    for number in count(1):
-        extra = "" if number == 1 else f"-{number}"
-        path = directory / f"{name}{extra}{suffix}"
-        try:
-            return path, path.open("xb")
-        except FileExistsError:
-            continue
+def record_name(dataset_name, row_number):
+    stem = re.sub(r"[^\w-]+", "-", dataset_name).strip("-_")[:64] or "dataset"
+    return f"{stem}-record-{row_number}"
 
 
 def _write_json(output, value, cancel):
     encoder = json.JSONEncoder(ensure_ascii=False, indent=2, allow_nan=False)
+    parts = []
+    length = 0
     for part in encoder.iterencode(value):
-        _check(cancel)
-        output.write(part.encode("utf-8"))
-    output.write(b"\n")
+        parts.append(part)
+        length += len(part)
+        if length >= 64 * 1024:
+            _check(cancel)
+            output.write("".join(parts).encode("utf-8"))
+            parts.clear()
+            length = 0
+    _check(cancel)
+    parts.append("\n")
+    output.write("".join(parts).encode("utf-8"))
 
 
 def _write_attachment(archive, name, source, cancel):
@@ -63,13 +67,18 @@ def _portable(value, write_binary):
     return str(value)
 
 
-def save_record(directory, dataset_name, row_number, values, audio_fields, audio_file, cancel, progress):
-    directory = Path(directory)
-    stem = re.sub(r"[^\w-]+", "-", dataset_name, flags=re.UNICODE).strip("-_")[:64] or "dataset"
-    name = f"{stem}-record-{row_number}"
+def save_record(destination, values, audio_fields, audio_file, cancel, progress):
     archive_needed = bool(audio_fields) or _contains_payload(values)
+    target = Path(destination)
+    suffix = ".zip" if archive_needed else ".json"
+    if target.suffix.lower() in {".json", ".zip"}:
+        target = target.with_suffix(suffix)
+    else:
+        target = target.with_name(target.name + suffix)
     _check(cancel)
-    temporary = tempfile.NamedTemporaryFile(prefix=".parquet-studio-", suffix=".part", dir=directory, delete=False)
+    if target.exists():
+        raise FileExistsError(f"A file named {target.name} already exists. Choose a different name.")
+    temporary = tempfile.NamedTemporaryFile(prefix=".parquet-studio-", suffix=".part", dir=target.parent, delete=False)
     temporary_path = Path(temporary.name)
     try:
         with temporary as output:
@@ -79,9 +88,9 @@ def save_record(directory, dataset_name, row_number, values, audio_fields, audio
                 _write_json(output, _portable(values, None), cancel)
                 missing_audio = 0
         _check(cancel)
-        target, reservation = _open_destination(directory, name, ".zip" if archive_needed else ".json")
+        with target.open("xb"):
+            pass
         try:
-            reservation.close()
             os.replace(temporary_path, target)
         except BaseException:
             target.unlink(missing_ok=True)
@@ -113,7 +122,9 @@ def _write_archive(output, values, audio_fields, audio_file, cancel, progress):
                 progress("Collecting audio for the record…", -1)
                 with tempfile.TemporaryDirectory(prefix="record-audio-") as directory:
                     try:
-                        source = audio_file(value, Path(directory))
+                        source = audio_file(column, value, Path(directory))
+                    except OutsideAudioDirectory:
+                        raise
                     except (ValueError, FileNotFoundError, PermissionError) as exc:
                         attachments[column] = {"error": str(exc)}
                     else:

@@ -124,15 +124,18 @@ ApplicationWindow {
         fileMode: FileDialog.SaveFile
         onAccepted: backend.downloadAudio(columnName, selectedFile)
     }
-    FolderDialog {
+    FileDialog {
         id: recordSaveDialog
         property int rowIndex: -1
-        title: "Choose a folder for the record"
+        title: "Save record as JSON or ZIP"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["Dataset records (*.json *.zip)", "All files (*)"]
         function download(row) {
             rowIndex = row
+            selectedFile = backend.recordSaveLocation(row)
             open()
         }
-        onAccepted: backend.downloadRecord(rowIndex, selectedFolder)
+        onAccepted: backend.downloadRecord(rowIndex, selectedFile)
     }
     Dialog {
         id: arrayDialog
@@ -182,9 +185,21 @@ ApplicationWindow {
         modal: true
         closePolicy: Popup.NoAutoClose
         standardButtons: Dialog.Yes | Dialog.No
-        onAccepted: backend.approveHost(true)
-        onRejected: backend.approveHost(false)
+        onAccepted: backend.approveRequest(true)
+        onRejected: backend.approveRequest(false)
         contentItem: Label { id: trustText; wrapMode: Text.WrapAnywhere; textFormat: Text.PlainText; padding: 16 }
+    }
+    Dialog {
+        id: audioFolderDialog
+        title: "Allow access to audio folder?"
+        anchors.centerIn: parent
+        width: Math.min(600, win.width - 80)
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        standardButtons: Dialog.Yes | Dialog.No
+        onAccepted: backend.approveRequest(true)
+        onRejected: backend.approveRequest(false)
+        contentItem: Label { id: audioFolderText; wrapMode: Text.WrapAnywhere; textFormat: Text.PlainText; padding: 16 }
     }
     Dialog {
         id: historyDialog
@@ -417,6 +432,10 @@ ApplicationWindow {
         target: backend
         function onErrorOccurred(message) { errorText.text = message; errorDialog.open() }
         function onHostApprovalRequested(message) { trustText.text = message; trustDialog.open() }
+        function onAudioFolderApprovalRequested(path) {
+            audioFolderText.text = "This audio file is outside the dataset folder. Allow reading audio from this folder while the dataset is open?\n\n" + path
+            audioFolderDialog.open()
+        }
         function onRemoteCredentialsRequired(profile, path, message) {
             sshDialog.prepare(profile, path, "Enter a password or select a key to open this file. " + message)
         }

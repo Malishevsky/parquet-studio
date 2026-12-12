@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 from threading import Event, Thread
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Property, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Property, QStandardPaths, Qt, QUrl, Signal, Slot
 
+from .audio import OutsideAudioDirectory
+from .row_export import record_name
 from .service import Service
 from .settings import Settings
 from .ssh import SSHAuthenticationRequired, UnknownHost, system_profiles
@@ -62,6 +64,7 @@ class Backend(QObject):
     detailsChanged = Signal()
     errorOccurred = Signal(str)
     hostApprovalRequested = Signal(str)
+    audioFolderApprovalRequested = Signal(str)
     remoteCredentialsRequired = Signal("QVariantMap", str, str)
     datasetOpened = Signal()
     audioReady = Signal(str)
@@ -209,17 +212,20 @@ class Backend(QObject):
             approved = f"{value.host}|{value.algorithm}|{value.fingerprint}"
             self._pending = (operation, callback, approved)
             self.hostApprovalRequested.emit(f"{value.host}\n{value.algorithm}\n{value.fingerprint}\n\nCompare this fingerprint with a trusted source before accepting.")
+        elif isinstance(value, OutsideAudioDirectory):
+            self._pending = (operation, callback, value.directory)
+            self.audioFolderApprovalRequested.emit(value.directory)
         elif not isinstance(value, InterruptedError):
             self.errorOccurred.emit(str(value))
         self.changed.emit()
 
     @Slot(bool)
-    def approveHost(self, accepted):
+    def approveRequest(self, accepted):
         pending, self._pending = self._pending, None
         if accepted and pending:
             self._start(*pending)
         elif pending:
-            self._status = "SSH host key rejected."
+            self._status = "Request declined."
             self.changed.emit()
 
     @Slot()
@@ -397,15 +403,23 @@ class Backend(QObject):
             self._start(lambda approved, cancel, progress: self.service.audio(column, approved, cancel, progress, destination),
                         lambda p: self.downloadReady.emit(p, ""))
 
+    @Slot(int, result=QUrl)
+    def recordSaveLocation(self, row):
+        row_number = self._page * self._size + row + 1
+        location = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation))
+        if not location.is_absolute() or not location.is_dir():
+            location = Path.home()
+        name = record_name(Path(self._title.rsplit(":", 1)[-1]).stem, row_number)
+        return QUrl.fromLocalFile(str(location / name))
+
     @Slot(int, QUrl)
     def downloadRecord(self, row, url):
         destination = url.toLocalFile()
         if not destination or self._busy or self._closing:
             return
-        row_number = self._page * self._size + row + 1
         self._export_row = row
-        self._start(lambda _, cancel, progress:
-                    self.service.export_record(row, row_number, destination, cancel, progress),
+        self._start(lambda approved, cancel, progress:
+                    self.service.export_record(row, destination, cancel, progress, approved),
                     lambda result: self.downloadReady.emit(
                         result["path"], "Some audio could not be included. See audio.json in the archive."
                         if result["missing_audio"] else ""))

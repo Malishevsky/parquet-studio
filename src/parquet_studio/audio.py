@@ -12,8 +12,14 @@ import wave
 
 
 AUDIO_SUFFIXES = {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".aiff", ".wma", ".mp4"}
-AUDIO_PATH_FIELDS = ("path", "audio_path", "audio_filepath", "wav_path", "file", "filename")
+AUDIO_PATH_FIELDS = ("path", "audio_path", "audio_filepath", "wav_path", "file", "filename", "file_path")
 MAX_AUDIO = 256 * 1024**2
+
+
+class OutsideAudioDirectory(ValueError):
+    def __init__(self, path, directory):
+        self.directory = str(directory)
+        super().__init__(f"Audio file is outside the dataset folder: {path}")
 
 
 def get_value(value, *names):
@@ -145,14 +151,14 @@ def audio_payload(value, output_dir: Path):
     raise ValueError("Unsupported audio representation.")
 
 
-def local_audio(dataset: Path, reference: str, origin: str = ""):
+def local_audio(dataset: Path, reference: str, origin: str = "", approved=()):
     base = (dataset if dataset.is_dir() else dataset.parent).resolve()
     folders = [Path(origin).parent, base] if origin else [base]
     for folder in dict.fromkeys(folders):
         target = (folder / reference).resolve()
-        if not target.is_relative_to(base):
-            raise ValueError("Audio path points outside the dataset directory.")
         if target.is_file():
+            if not target.is_relative_to(base) and not any(target.is_relative_to(folder) for folder in approved):
+                raise OutsideAudioDirectory(target, target.parent)
             if target.stat().st_size > MAX_AUDIO:
                 raise ValueError("Invalid or oversized audio file.")
             return target

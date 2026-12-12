@@ -8,8 +8,8 @@ import shutil
 import tempfile
 
 from .arrays import format_array
-from .audio import AUDIO_PATH_FIELDS, audio_candidate, audio_payload, format_detail, get_value, local_audio
-from .dataset import Dataset, has_json_preview, is_array_column, is_audio_column
+from .audio import AUDIO_PATH_FIELDS, OutsideAudioDirectory, audio_candidate, audio_payload, format_detail, get_value, local_audio
+from .dataset import Dataset, has_json_preview, is_array_column, is_audio_column, sample_rate_column
 from .row_export import save_record
 from .ssh import SSHConnection, download_jsonl, fetch_audio, list_remote, remote_datasets
 
@@ -34,6 +34,7 @@ class Service:
         self.current_detail = {}
         self.current_key = None
         self.audio_dir = None
+        self.audio_roots = set()
 
     def _require(self):
         if self.dataset is None:
@@ -65,6 +66,7 @@ class Service:
     def _replace(self, new, snapshot, remote=None):
         self._close_dataset()
         self.dataset, self._remote = new, remote
+        self.audio_roots.clear()
         self.keys, self.current_detail, self.current_key = snapshot["keys"], {}, None
         return snapshot
 
@@ -114,12 +116,17 @@ class Service:
         return run(connection)
 
     def _open_dataset(self, path, cancel, progress, remote=None, **options):
-        progress("Reading Parquet metadata over SFTP..." if options.get("filesystem")
-                 else "Reading dataset schema...", -1)
+        fs = options.get("filesystem")
+        status = "Reading Parquet metadata over SFTP" if fs is not None else "Reading dataset schema"
+        progress(status + "…", -1)
+        if fs is not None:
+            fs.track_reads(cancel, progress, status)
         dataset = None
         try:
             dataset = Dataset(path, **options)
             progress("Loading the first page...", -1)
+            if fs is not None:
+                fs.track_reads(cancel, progress, "Loading the first page")
             snapshot = self._snapshot(dataset, dataset.page())
             if cancel.is_set(): raise InterruptedError("Operation cancelled.")
             snapshot["path"] = remote.path if remote else str(dataset.path)
@@ -187,10 +194,10 @@ class Service:
         return self._remote_operation(profile, password, approved, cancel, progress,
                                       open_dataset, "Checking remote dataset files...")
 
-    def _query(self, cancel, method, *args, **kwargs):
+    def _query(self, cancel, method, *args, progress=None, **kwargs):
         try:
             if self._remote and self._remote.filesystem is not None:
-                self._remote.filesystem.cancel = cancel
+                self._remote.filesystem.track_reads(cancel, progress)
                 with self._remote.connection.cancel_sftp_reads(cancel):
                     return method(*args, **kwargs)
             return method(*args, **kwargs)
@@ -201,7 +208,7 @@ class Service:
 
     def page(self, options, cancel, progress):
         progress("Running query (metadata only)...", -1)
-        result = self._query(cancel, self._require().page, **options)
+        result = self._query(cancel, self._require().page, progress=progress, **options)
         if cancel.is_set(): raise InterruptedError("Operation cancelled.")
         self.keys, self.current_detail, self.current_key = result["keys"], {}, None
         return result
@@ -219,7 +226,7 @@ class Service:
             lazy = c.kind in {"array", "struct", "binary", "map"}
             array = is_array_column(c, dataset.by_name)
             show = ("Show array" if array else "Show JSON" if has_json_preview(c) else "") if value != "NULL" else ""
-            audio = is_audio_column(c) or (c.kind == "binary" and not array) or (not lazy and audio_candidate(c.name, value))
+            audio = is_audio_column(c, dataset.by_name) or (c.kind == "binary" and not array) or (not lazy and audio_candidate(c.name, value))
             fields.append({"name": c.name, "type": c.type, "text": format_detail(value),
                            "audio": audio and value != "NULL", "show": show})
         return fields
@@ -229,33 +236,38 @@ class Service:
             raise ValueError("Select a row on the current page.")
         return self.keys[row]
 
-    def export_record(self, row, row_number, directory, cancel, progress):
+    def export_record(self, row, destination, cancel, progress, approved=""):
         dataset = self._require()
         key = self._row_key(row)
+        if approved:
+            self.audio_roots.add(approved)
         progress("Reading the selected record…", -1)
-        values = self._query(cancel, dataset.record, key)
+        values = self._query(cancel, dataset.record, key, progress=progress)
         audio_fields = {c.name for c in dataset.columns
                         if values[c.name] is not None and not is_array_column(c, dataset.by_name)
-                        and (is_audio_column(c) or audio_candidate(c.name, values[c.name]))}
+                        and (is_audio_column(c, dataset.by_name) or audio_candidate(c.name, values[c.name]))}
         structured_paths = {path for column in audio_fields
                             if isinstance(path := get_value(values[column], *AUDIO_PATH_FIELDS), str)}
         audio_fields = {column for column in audio_fields
                         if not (isinstance(values[column], str) and values[column] in structured_paths)}
-        return save_record(directory, dataset.path.stem, row_number, values, audio_fields,
-                           lambda value, output: self._audio_file(value, key[0], output, cancel, progress),
-                           cancel, progress)
+        def audio_file(column, value, output):
+            if rate := sample_rate_column(dataset.by_name[column], dataset.by_name):
+                value = {"samples": value, "sample_rate": values[rate]}
+            return self._audio_file(value, key[0], output, cancel, progress)
 
-    def _value(self, column, action, cancel):
+        return save_record(destination, values, audio_fields, audio_file, cancel, progress)
+
+    def _value(self, column, action, cancel, progress):
         if self.current_key is None or column not in self.current_detail:
             raise ValueError("Select a row first.")
-        return self._query(cancel, self._require().value, self.current_key, column, action)
+        return self._query(cancel, self._require().value, self.current_key, column, action, progress=progress)
 
     def show(self, column, cancel, progress):
         progress("Loading selected value...", -1)
         dataset = self._require()
         c = dataset.by_name[column]
         array = is_array_column(c, dataset.by_name)
-        value = self._value(column, "show", cancel)
+        value = self._value(column, "show", cancel, progress)
         if cancel.is_set(): raise InterruptedError("Operation cancelled.")
         if array:
             return {"title": f"Array: {column}", "text": format_array(value, c.type)}
@@ -268,12 +280,23 @@ class Service:
 
     def audio(self, column, approved, cancel, progress, destination=None):
         progress("Loading selected audio only...", -1)
-        value = self._value(column, "download" if destination else "play", cancel)
+        action = "download" if destination else "play"
+        value = self._value(column, action, cancel, progress)
+        if approved:
+            self.audio_roots.add(approved)
         if self.audio_dir is None:
             self.audio_dir = Path(tempfile.mkdtemp(prefix="audio-", dir=self.settings.cache))
         output = Path(tempfile.mkdtemp(prefix="clip-", dir=self.audio_dir))
         try:
-            path = self._audio_file(value, self.current_key[0], output, cancel, progress)
+            origin = self.current_key[0]
+            try:
+                path = self._audio_file(value, origin, output, cancel, progress)
+            except (FileNotFoundError, OutsideAudioDirectory):
+                fallback = self._query(cancel, self.dataset.matching_audio_column, self.current_key, column, value) if isinstance(value, str) else None
+                if fallback is None:
+                    raise
+                embedded = self._query(cancel, self.dataset.value, self.current_key, fallback, action, progress=progress)
+                path = self._audio_file(embedded, origin, output, cancel, progress)
             if cancel.is_set(): raise InterruptedError("Operation cancelled.")
             if destination:
                 target = Path(destination)
@@ -295,14 +318,15 @@ class Service:
             return path
         remote = self._remote
         if remote is None:
-            return local_audio(self.dataset.path, path, origin)
+            return local_audio(self.dataset.path, path, origin, self.audio_roots)
 
         destination = output / ("audio" + Path(path).suffix.lower())
         progress("Fetching the referenced audio file over SFTP...", -1)
         try:
             sftp = remote.connection.open_sftp(cancel)
             with remote.connection.cancel_sftp_reads(cancel):
-                return fetch_audio(sftp, remote.base, path, destination, cancel, remote.origins.get(origin, ""))
+                return fetch_audio(sftp, remote.base, path, destination, cancel,
+                                   remote.origins.get(origin, ""), self.audio_roots)
         except (InterruptedError, TimeoutError):
             remote.connection.reset_sftp()
             raise
