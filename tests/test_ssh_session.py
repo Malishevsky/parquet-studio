@@ -1,13 +1,17 @@
+from contextlib import nullcontext
+import json
 from pathlib import Path
 import posixpath
 import stat
 from threading import Event
 from types import SimpleNamespace
+import wave
+from zipfile import ZipFile
 
 from paramiko import SSHException
 import pytest
 
-from parquet_studio import service
+from parquet_studio import service, ssh
 from parquet_studio.ssh import list_remote
 
 
@@ -24,8 +28,8 @@ def session(monkeypatch, tmp_path):
     cache.mkdir()
 
     class Connection:
-        def __init__(self, profile, password, known_hosts, approved):
-            self.sftp = self
+        def __init__(self, profile, password, known_hosts, approved, cancel):
+            self.sftp_ready = True
             self.active = True
             self.closed = 0
             self.failure = None
@@ -38,6 +42,12 @@ def session(monkeypatch, tmp_path):
 
         def matches(self, profile, password):
             return self.active and self.credentials == (profile["host"], password)
+
+        def open_sftp(self, cancel):
+            return self
+
+        def cancel_sftp_reads(self, cancel):
+            return nullcontext()
 
         def close(self):
             self.active = False
@@ -74,8 +84,12 @@ def session(monkeypatch, tmp_path):
         def open(self, path, mode):
             assert mode == "rb"
             source = (root / path.lstrip("/")).open("rb")
+            used = False
 
             def readv(parts, **_):
+                nonlocal used
+                assert not used
+                used = True
                 for offset, length in parts:
                     self.ranges.append((path, offset, length))
                     source.seek(offset)
@@ -204,6 +218,54 @@ def test_remote_parquet_pages_read_ranges_instead_of_downloading(session):
     assert worker.page({"page": 320}, cancel, progress)["rows"] == [["32000", "last"]]
 
 
+def test_parquet_audio_column_is_not_read_until_play(session):
+    import duckdb
+
+    worker, connections, _, open_dataset = session
+    root = worker.settings.cache.parent / "server"
+    wav = root / "audio.wav"
+    with wave.open(str(wav), "wb") as file:
+        file.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        file.writeframes(b"\x00\x00" * 4096)
+    with duckdb.connect() as db:
+        db.execute(f"""COPY (
+            SELECT i AS id, {{'bytes': content || encode(i::VARCHAR), 'path': 'audio.wav'}} AS audio
+            FROM range(512) t(i), read_blob('{wav.as_posix()}')
+        ) TO '{(root / 'audio.parquet').as_posix()}' (COMPRESSION uncompressed)""")
+
+    snapshot = open_dataset("/audio.parquet")
+    connection = connections[0]
+    cancel, progress = Event(), lambda *_: None
+    snapshot_rows = snapshot["rows"]
+    assert snapshot_rows[0] == ["0", "Audio (on demand)"]
+    assert worker.detail(0, cancel, progress)[1]["audio"]
+    transferred = sum(length for _, _, length in connection.ranges)
+    assert transferred < snapshot["fileSize"] // 5
+    clip = worker.audio("audio", "", cancel, progress)
+    with wave.open(clip, "rb") as file:
+        assert file.getnframes() == 4096
+    assert sum(length for _, _, length in connection.ranges) > transferred
+    assert connection.downloads == []
+
+
+def test_jsonl_audio_reference_starts_in_the_rows_shard(session):
+    worker, connections, _, open_dataset = session
+    shard = worker.settings.cache.parent / "server" / "second"
+    (shard / "data.jsonl").write_text('{"id":2,"recording":{"audio_filepath":"clip.wav"}}\n', encoding="utf-8")
+    (shard / "clip.wav").write_bytes(b"shard audio")
+    open_dataset("/")
+    cancel, progress = Event(), lambda *_: None
+    worker.page({"sort_column": "id", "descending": True}, cancel, progress)
+    assert next(field for field in worker.detail(0, cancel, progress) if field["name"] == "recording")["audio"]
+    clip = worker.audio("recording", "", cancel, progress)
+    assert Path(clip).read_bytes() == b"shard audio"
+    assert connections[0].downloads[-1] == "/second/clip.wav"
+    result = worker.export_record(0, 1, shard.parent.parent, cancel, progress)
+    with ZipFile(result["path"]) as archive:
+        audio = json.loads(archive.read("audio.json"))
+        assert archive.read(audio["recording"]["file"]) == b"shard audio"
+
+
 def test_sftp_listing_contains_unsupported_files_and_links():
     class SFTP:
         def normalize(self, path):
@@ -221,3 +283,37 @@ def test_sftp_listing_contains_unsupported_files_and_links():
     assert entries["data.JSONL"]["format"] == "jsonl"
     assert entries["nested"]["directory"]
     assert entries["link"]["link"]
+
+
+def test_sftp_channel_start_times_out_and_closes_channel(monkeypatch, tmp_path):
+    entered, closed = Event(), Event()
+
+    def invoke_subsystem(name):
+        assert name == "sftp"
+        entered.set()
+        assert closed.wait(2)
+        raise OSError("Channel closed")
+
+    channel = SimpleNamespace(settimeout=lambda _: None, invoke_subsystem=invoke_subsystem, close=closed.set)
+    transport = SimpleNamespace(open_session=lambda timeout: channel)
+    client = SimpleNamespace(get_transport=lambda: transport, close=lambda: None)
+    monkeypatch.setattr(ssh, "connect", lambda *_: client)
+    wait = ssh._wait_for_stage
+    monkeypatch.setattr(ssh, "_wait_for_stage",
+                        lambda action, cancel, timeout, message, abort: wait(action, cancel, 0.1, message, abort))
+    cancel = Event()
+    connection = ssh.SSHConnection({"host": "test"}, "", tmp_path / "known_hosts", "", cancel)
+    with pytest.raises(TimeoutError, match="did not start SFTP"):
+        connection.open_sftp(cancel)
+    assert entered.is_set() and closed.wait(1)
+    assert not connection.sftp_ready
+
+
+def test_history_reuses_a_matching_password_authenticated_session(monkeypatch, tmp_path):
+    transport = SimpleNamespace(is_active=lambda: True, is_authenticated=lambda: True)
+    monkeypatch.setattr(ssh, "connect", lambda *_: SimpleNamespace(get_transport=lambda: transport))
+    profile = {"host": "test", "user": "reader"}
+    connection = ssh.SSHConnection(profile, "session-password", tmp_path / "known_hosts", "", Event())
+    assert connection.matches(profile, None)
+    assert not connection.matches(profile, "")
+    assert not connection.matches({**profile, "user": "another"}, None)

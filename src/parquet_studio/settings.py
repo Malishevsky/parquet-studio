@@ -1,4 +1,4 @@
-"""Per-user profiles and recent datasets; credentials are deliberately not persisted."""
+"""Per-user preferences, profiles and recent datasets."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -41,6 +41,23 @@ class Settings:
             os.replace(temp, self.path)
         finally:
             Path(temp).unlink(missing_ok=True)
+
+    @property
+    def theme(self):
+        return "dark" if self.data.get("theme") == "dark" else "light"
+
+    def set_theme(self, theme):
+        if theme not in ("light", "dark"):
+            raise ValueError("Choose the light or dark theme.")
+        if theme == self.theme:
+            return
+        previous = self.data
+        self.data = {**previous, "theme": theme}
+        try:
+            self.save()
+        except OSError:
+            self.data = previous
+            raise
 
     def save_profile(self, profile: dict) -> dict:
         fields = ("id", "name", "host", "port", "user", "key", "path", "alias")

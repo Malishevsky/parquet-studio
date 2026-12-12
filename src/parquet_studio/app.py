@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QCoreApplication, QEvent, QTimer, QUrl, qInstallMessageHandler
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
@@ -39,12 +39,14 @@ def main(argv=None):
     app.setApplicationName("Parquet Studio")
     app.setOrganizationName("ParquetStudio")
     app.setApplicationVersion(__version__)
+    package_dir = Path(__file__).parent
+    app.setWindowIcon(QIcon(str(package_dir / "assets" / "parquet-studio.png")))
     QQuickStyle.setStyle("Fusion")
     backend = Backend(settings)
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("backend", backend)
     engine.rootContext().setContextProperty("appVersion", __version__)
-    engine.load(QUrl.fromLocalFile(str(Path(__file__).parent / "qml" / "Main.qml")))
+    engine.load(QUrl.fromLocalFile(str(package_dir / "qml" / "Main.qml")))
     if not engine.rootObjects():
         backend.shutdown()
         return 1

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from array import array
+import base64
+import binascii
 import json
 import math
 from pathlib import Path
@@ -10,6 +12,7 @@ import wave
 
 
 AUDIO_SUFFIXES = {".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".aac", ".aiff", ".wma", ".mp4"}
+AUDIO_PATH_FIELDS = ("path", "audio_path", "audio_filepath", "wav_path", "file", "filename")
 MAX_AUDIO = 256 * 1024**2
 
 
@@ -25,17 +28,35 @@ def audio_candidate(name, value):
         b = get_value(value, "bytes", "data")
         a = get_value(value, "array", "samples", "waveform")
         r = get_value(value, "sampling_rate", "sample_rate")
-        p = get_value(value, "path")
-        return isinstance(b, (bytes, bytearray)) or (isinstance(a, (list, tuple)) and r is not None) or (isinstance(p, str) and Path(p).suffix.lower() in AUDIO_SUFFIXES)
+        p = get_value(value, *AUDIO_PATH_FIELDS)
+        return (isinstance(b, (bytes, bytearray)) or _encoded_audio(b)
+                or (isinstance(a, (list, tuple)) and r is not None)
+                or _audio_path(p))
     if isinstance(value, (bytes, bytearray)):
         return magic_suffix(value) != ".bin" or "audio" in name.lower()
+    return _audio_path(value) or _encoded_audio(value)
+
+
+def _audio_path(value):
     return isinstance(value, str) and len(value) < 4096 and Path(value).suffix.lower() in AUDIO_SUFFIXES
+
+
+def _encoded_audio(value):
+    if not isinstance(value, str):
+        return False
+    if value.startswith("data:audio/"):
+        return ";base64," in value[:256]
+    try:
+        return magic_suffix(base64.b64decode(value[:24], validate=True)) != ".bin"
+    except (ValueError, binascii.Error):
+        return False
 
 
 def magic_suffix(data):
     if data[:4] == b"RIFF" and data[8:12] == b"WAVE": return ".wav"
     if data[:4] == b"fLaC": return ".flac"
     if data[:4] == b"OggS": return ".ogg"
+    if data[:4] == b"FORM" and data[8:12] in {b"AIFF", b"AIFC"}: return ".aiff"
     if data[:3] == b"ID3" or (len(data) > 1 and data[0] == 255 and data[1] & 224 == 224): return ".mp3"
     if data[4:8] == b"ftyp": return ".m4a"
     return ".bin"
@@ -68,12 +89,30 @@ def format_detail(value):
 
 def audio_payload(value, output_dir: Path):
     """Return ('file', local path) or ('reference', path stored in dataset)."""
-    b = get_value(value, "bytes", "data") if isinstance(value, dict) else value if isinstance(value, (bytes, bytearray)) else None
+    if value is None:
+        raise ValueError("This row has no audio in the selected column.")
+    if isinstance(value, str) and value.startswith(("{", '"')):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass
+    p = get_value(value, *AUDIO_PATH_FIELDS) if isinstance(value, dict) else value
+    b = get_value(value, "bytes", "data", "base64") if isinstance(value, dict) else value
+    if isinstance(b, str) and (isinstance(value, dict) or _encoded_audio(b)):
+        if b.startswith("data:audio/"):
+            b = b.partition(",")[2]
+        if len(b) > ((MAX_AUDIO + 2) // 3) * 4:
+            raise ValueError("Embedded audio exceeds 256 MiB.")
+        try:
+            b = base64.b64decode(b, validate=True)
+        except (ValueError, binascii.Error):
+            if not _audio_path(p):
+                raise ValueError("Embedded audio contains invalid base64 data.") from None
+            b = None
     if isinstance(b, (bytes, bytearray)) and b:
         if len(b) > MAX_AUDIO: raise ValueError("Embedded audio exceeds 256 MiB.")
         suffix = magic_suffix(b)
-        p = get_value(value, "path")
-        if suffix == ".bin" and isinstance(p, str) and Path(p).suffix.lower() in AUDIO_SUFFIXES:
+        if suffix == ".bin" and _audio_path(p):
             suffix = Path(p).suffix.lower()
         if suffix == ".bin": raise ValueError("Unrecognized audio codec.")
         dest = output_dir / ("audio" + suffix)
@@ -101,15 +140,20 @@ def audio_payload(value, output_dir: Path):
         with wave.open(str(dest), "wb") as w:
             w.setnchannels(len(channels)); w.setsampwidth(2); w.setframerate(rate); w.writeframes(pcm.tobytes())
         return "file", dest
-    p = get_value(value, "path") if isinstance(value, dict) else value
-    if isinstance(p, str) and Path(p).suffix.lower() in AUDIO_SUFFIXES:
+    if _audio_path(p):
         return "reference", p
     raise ValueError("Unsupported audio representation.")
 
 
-def local_audio(dataset: Path, reference: str):
+def local_audio(dataset: Path, reference: str, origin: str = ""):
     base = (dataset if dataset.is_dir() else dataset.parent).resolve()
-    target = (base / reference).resolve(strict=True)
-    if not target.is_relative_to(base): raise ValueError("Audio path points outside the dataset directory.")
-    if not target.is_file() or target.stat().st_size > MAX_AUDIO: raise ValueError("Invalid or oversized audio file.")
-    return target
+    folders = [Path(origin).parent, base] if origin else [base]
+    for folder in dict.fromkeys(folders):
+        target = (folder / reference).resolve()
+        if not target.is_relative_to(base):
+            raise ValueError("Audio path points outside the dataset directory.")
+        if target.is_file():
+            if target.stat().st_size > MAX_AUDIO:
+                raise ValueError("Invalid or oversized audio file.")
+            return target
+    raise FileNotFoundError(f"Audio file not found: {reference}")

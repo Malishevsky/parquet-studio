@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import os
@@ -9,7 +11,8 @@ from pathlib import Path, PureWindowsPath
 import posixpath
 import shutil
 import stat
-from threading import Event
+from threading import Event, Thread
+import time
 
 from .dataset import dataset_format
 
@@ -18,6 +21,10 @@ class UnknownHost(Exception):
     def __init__(self, host, algorithm, fingerprint):
         self.host, self.algorithm, self.fingerprint = host, algorithm, fingerprint
         super().__init__(f"Unknown SSH host {host}\n{algorithm} {fingerprint}")
+
+
+class SSHAuthenticationRequired(Exception):
+    pass
 
 
 def fingerprint(key):
@@ -67,45 +74,94 @@ def system_profiles():
     return result
 
 
-def connect(profile: dict, password: str, known_hosts: Path, approved=""):
-    from paramiko import SSHClient
+def _wait_for_stage(action, cancel, timeout, timeout_message, abort):
+    """Bound calls that may ignore Paramiko's socket or channel timeouts."""
+    _check(cancel)
+    finished, abandoned = Event(), Event()
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(action())
+        except BaseException as exc:
+            result.set_exception(exc)
+        finally:
+            finished.set()
+            if abandoned.is_set():
+                abort()
+
+    deadline = time.monotonic() + timeout
+    Thread(target=run, daemon=True).start()
+    while True:
+        done = finished.wait(0.1)
+        if not cancel.is_set() and done:
+            return result.result()
+        if cancel.is_set() or time.monotonic() >= deadline:
+            abandoned.set()
+            # Also interrupt the current attempt. The worker cleans up any
+            # resource created after this abort, such as a late TCP socket.
+            Thread(target=abort, daemon=True).start()
+            _check(cancel)
+            raise TimeoutError(timeout_message)
+
+
+def connect(profile: dict, password: str | None, known_hosts: Path, approved, cancel):
+    from paramiko import AuthenticationException, SSHClient, SSHException, Transport
 
     client = SSHClient()
-    client.load_system_host_keys()
-    user_hosts = Path.home() / ".ssh" / "known_hosts"
-    if user_hosts.is_file():
-        client.load_system_host_keys(str(user_hosts))
-    if known_hosts.exists():
-        client.load_host_keys(str(known_hosts))
-    client.set_missing_host_key_policy(HostPolicy(known_hosts, approved))
-    cfg = ssh_config() if profile.get("alias") else None
-    if cfg:
-        opts = cfg.lookup(profile["alias"])
-        if opts.get("proxyjump") or opts.get("proxycommand") not in (None, "none", "None"):
-            raise ValueError("ProxyJump/ProxyCommand is not supported. Use a direct SSH endpoint.")
-    keys = None
-    if str(profile.get("key", "")).strip():
-        keys = os.path.expandvars(os.path.expanduser(profile["key"]))
-    try:
-        client.connect(hostname=str(profile["host"]).strip(), port=int(profile.get("port") or 22),
-                       username=profile.get("user") or None, password=password or None,
-                       key_filename=keys, allow_agent=True, look_for_keys=True,
-                       timeout=15, banner_timeout=15, auth_timeout=20)
-        transport = client.get_transport()
-        if transport:
-            transport.set_keepalive(20)
-        return client
-    except BaseException:
+    abandoned = Event()
+    host = profile["host"].strip()
+    port = int(profile.get("port") or 22)
+
+    def abort():
+        abandoned.set()
         client.close()
-        raise
+
+    def create_transport(sock, **kwargs):
+        if cancel.is_set() or abandoned.is_set():
+            sock.close()
+            raise InterruptedError("Operation cancelled.")
+        return Transport(sock, **kwargs)
+
+    def start():
+        try:
+            client.load_system_host_keys()
+            if known_hosts.exists():
+                client.load_host_keys(str(known_hosts))
+            client.set_missing_host_key_policy(HostPolicy(known_hosts, approved))
+            cfg = ssh_config() if profile.get("alias") else None
+            if cfg:
+                opts = cfg.lookup(profile["alias"])
+                if opts.get("proxyjump") or opts.get("proxycommand") not in (None, "none", "None"):
+                    raise ValueError("ProxyJump/ProxyCommand is not supported. Use a direct SSH endpoint.")
+            key = str(profile.get("key") or "").strip()
+            keys = os.path.expandvars(os.path.expanduser(key)) if key else None
+            _check(cancel)
+            _check(abandoned)
+            client.connect(hostname=host, port=port, username=profile.get("user") or None,
+                           password=password or None, key_filename=keys, allow_agent=True, look_for_keys=True,
+                           timeout=12, banner_timeout=12, auth_timeout=15, transport_factory=create_transport)
+            client.get_transport().set_keepalive(20)
+            return client
+        except SSHException as exc:
+            client.close()
+            if (isinstance(exc, AuthenticationException)
+                    or str(exc) == "No authentication methods available"):
+                raise SSHAuthenticationRequired(str(exc) or "SSH authentication failed.") from exc
+            raise
+        except BaseException:
+            client.close()
+            raise
+
+    return _wait_for_stage(start, cancel, 35, f"SSH connection or sign-in timed out for {host}:{port}.", abort)
 
 
 class SSHConnection:
     """Worker-owned transport with one reusable SFTP channel."""
 
-    def __init__(self, profile, password, known_hosts, approved):
-        self.credentials = self._credentials(profile, password)
-        self.client = connect(profile, password, known_hosts, approved)
+    def __init__(self, profile, password, known_hosts, approved, cancel):
+        self.credentials = self._credentials(profile, password or "")
+        self.client = connect(profile, password, known_hosts, approved, cancel)
         self._sftp = None
 
     @staticmethod
@@ -114,7 +170,8 @@ class SSHConnection:
                 profile.get("key") or "", profile.get("alias") or "", password)
 
     def matches(self, profile, password):
-        return self.credentials == self._credentials(profile, password) and self.active
+        session_password = self.credentials[-1] if password is None else password
+        return self.credentials == self._credentials(profile, session_password) and self.active
 
     @property
     def active(self):
@@ -122,13 +179,56 @@ class SSHConnection:
         return transport is not None and transport.is_active() and transport.is_authenticated()
 
     @property
-    def sftp(self):
-        if self._sftp is not None and self._sftp.get_channel().closed:
-            self.reset_sftp()
-        if self._sftp is None:
-            self._sftp = self.client.open_sftp()
-            self._sftp.get_channel().settimeout(30)
+    def sftp_ready(self):
+        return self._sftp is not None and not self._sftp.get_channel().closed
+
+    def open_sftp(self, cancel):
+        _check(cancel)
+        if self.sftp_ready:
+            return self._sftp
+        from paramiko import SFTPClient
+
+        self.reset_sftp()
+        channel = None
+
+        def close_channel():
+            if channel is not None:
+                channel.close()
+
+        def start():
+            nonlocal channel
+            channel = self.client.get_transport().open_session(timeout=10)
+            try:
+                channel.settimeout(20)
+                channel.invoke_subsystem("sftp")
+                return SFTPClient(channel)
+            except BaseException:
+                close_channel()
+                raise
+
+        self._sftp = _wait_for_stage(start, cancel, 15, "The SSH server did not start SFTP within 15 seconds.",
+                                     close_channel)
         return self._sftp
+
+    @contextmanager
+    def cancel_sftp_reads(self, cancel):
+        sftp = self._sftp
+        if sftp is None:
+            yield
+            return
+        finished = Event()
+
+        def interrupt():
+            while not finished.wait(0.1):
+                if cancel.is_set():
+                    sftp.close()
+                    break
+
+        Thread(target=interrupt, daemon=True).start()
+        try:
+            yield
+        finally:
+            finished.set()
 
     def reset_sftp(self):
         if self._sftp is not None:
@@ -267,20 +367,27 @@ def download_jsonl(sftp, files, remote_base, destination, cancel, progress):
     return cached
 
 
-def fetch_audio(sftp, dataset_path: str, relative: str, destination: Path, cancel: Event):
-    base = dataset_path if stat.S_ISDIR(sftp.stat(dataset_path).st_mode or 0) else posixpath.dirname(dataset_path)
-    base = sftp.normalize(base)
-    path = sftp.normalize(posixpath.join(base, relative))
-    if posixpath.commonpath([base, path]) != base:
-        raise ValueError("Audio path points outside the dataset directory.")
-    attr = sftp.stat(path)
-    if not stat.S_ISREG(attr.st_mode or 0) or (attr.st_size or 0) > 256 * 1024**2:
+def fetch_audio(sftp, base: str, reference: str, destination: Path, cancel: Event, origin=""):
+    folders = [posixpath.dirname(origin), base] if origin else [base]
+    for folder in dict.fromkeys(folders):
+        _check(cancel)
+        try:
+            path = sftp.normalize(posixpath.join(folder, reference))
+            if posixpath.commonpath([base, path]) != base:
+                raise ValueError("Audio path points outside the dataset directory.")
+            attr = sftp.stat(path)
+        except FileNotFoundError:
+            continue
+        break
+    else:
+        raise FileNotFoundError(f"Audio file not found on the SSH server: {reference}")
+    if not stat.S_ISREG(attr.st_mode or 0) or attr.st_size is None or attr.st_size > 256 * 1024**2:
         raise ValueError("Audio must be a regular file no larger than 256 MiB.")
     def callback(transferred, _total):
         _check(cancel)
         if transferred > 256 * 1024**2:
             raise ValueError("Remote audio exceeded 256 MiB during transfer.")
     sftp.get(str(path), str(destination), callback=callback, max_concurrent_prefetch_requests=32)
-    if destination.stat().st_size != (attr.st_size or 0):
+    if destination.stat().st_size != attr.st_size:
         raise OSError("Remote audio changed during transfer.")
     return destination

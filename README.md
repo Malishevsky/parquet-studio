@@ -27,9 +27,9 @@ Large binary objects and arrays are handled separately from ordinary text and sc
 | Data type | Displayed immediately | Loaded on demand |
 | --- | --- | --- |
 | Text and scalar values | Value or preview | — |
-| Native Parquet arrays | Shape and size metadata | **Show array** |
+| Native Parquet arrays | Local shape and size metadata or an on-demand marker for remote Parquet | **Show array** |
 | Serialized NumPy arrays | Shape and dtype, if separately available | **Show array** |
-| Embedded audio | Available size or sample metadata | **Play audio** or **Download** |
+| Embedded audio | Available local size or sample metadata, or an on-demand marker for remote Parquet | **Play audio** or **Download** |
 | External audio files | Stored path and available metadata | **Play audio** or **Download** |
 
 ### NumPy arrays
@@ -69,7 +69,7 @@ Supported representations include:
 
 Playback uses Qt Multimedia. PCM arrays are converted to WAV on demand. A selected recording may be cached temporarily for repeated playback, avoiding an additional transfer.
 
-Opening remote Parquet starts by reading file metadata and the ranges required by the first page. The application keeps a bounded block cache in memory for repeated reads. Search, sorting, and complex previews can require additional ranges. Files referenced by an audio field are transferred when requested.
+Opening remote Parquet reads file metadata and the ranges needed for scalar previews on the first page. Audio, arrays, blobs, structs, and maps show an on-demand marker. Explicit actions and filters or sorts on these columns can read additional ranges. JSONL audio supports base64 and relative file references. Relative audio references are resolved next to the file containing the row, with the selected dataset folder as a fallback.
 
 ## Architecture
 
@@ -139,13 +139,15 @@ uv run parquet-studio demo.parquet
 
 In Parquet Studio:
 
-1. Select **Open → SSH / SFTP → New connection**, or choose a saved/imported host.
+1. Select **Open → SSH / SFTP → New connection**, or choose a saved host. Use **Import OpenSSH profiles** to load aliases from `~/.ssh/config`.
 2. Enter the hostname, username, port, and optional private key.
 3. Authenticate using your SSH agent, private key, or password. Verify the host key fingerprint on the first connection.
 4. Enter a remote path, click **Browse**, select a file or directory, and choose **Open selected file / directory**. Turn on **Show all files** to include the rest of the folder contents in the listing.
 5. Opening a folder includes its supported dataset files recursively. Parquet is read in ranges as needed, and JSONL is downloaded before opening. The connection profile is saved after a successful open.
 
 Passwords and private-key passphrases are not stored in the configuration file.
+
+Opening the SSH dialog leaves the connection idle. Selecting a remote file from **Recent** opens that file directly with its saved profile. If authentication needs a password or key, the app opens the SSH form with that file selected.
 
 SFTP-only accounts are supported. ProxyJump, ProxyCommand, and interactive MFA are not directly supported in this version. A trusted, separately configured direct tunnel may be used where appropriate.
 
@@ -154,6 +156,8 @@ SFTP-only accounts are supported. ProxyJump, ProxyCommand, and interactive MFA a
 Open a local file, local directory, remote dataset, or an entry in **Recent**. Use **Search** to find text across supported columns, add one or more **Filter** conditions, and sort using the table headers or the **Sort** menu. Active filters can be removed individually or cleared with **Reset all**.
 
 The table supports page sizes from 25 to 500 rows. Select a row to inspect its lightweight metadata. Use **Show array**, **Play audio**, or **Download** to explicitly request a heavy field.
+
+Use **Download** in the **Record** column to save a complete row. A scalar row is saved as JSON. Rows with audio, arrays, or binary values are saved as ZIP archives. Each archive contains `record.json` with the full row. Audio and binary files are included as separate entries, and `audio.json` lists audio files and any references that could not be resolved. Native arrays remain in `record.json`.
 
 ### Available filter metrics
 

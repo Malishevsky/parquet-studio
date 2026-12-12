@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -167,8 +168,13 @@ def is_audio_column(c: Column) -> bool:
     if c.kind == "struct":
         return (c.field("sampling_rate", "sample_rate") is not None and c.field("array", "samples", "waveform") is not None
                 or c.field("path") is not None and c.field("bytes", "data") is not None
+                or c.field("audio_path", "audio_filepath", "wav_path") is not None
                 or any(x in name for x in ("audio", "waveform", "speech", "sound")))
-    return c.kind == "binary" and any(x in name for x in ("audio", "waveform", "speech", "sound", "wav", "mp3"))
+    if c.kind == "binary":
+        return any(x in name for x in ("audio", "waveform", "speech", "sound", "wav", "mp3"))
+    return c.kind == "text" and name in {
+        "audio", "audio_data", "audio_bytes", "audio_base64", "audio_b64", "wav", "mp3", "flac",
+    }
 
 
 def is_array_column(c: Column, columns: dict[str, Column]) -> bool:
@@ -188,7 +194,12 @@ def has_json_preview(c: Column) -> bool:
     return c.type == "JSON" or (c.kind in {"struct", "map"} and not is_audio_column(c))
 
 
-def preview_expr(c: Column, columns: dict[str, Column] | None = None) -> str:
+def preview_expr(c: Column, columns: dict[str, Column] | None = None, *, defer_payloads=False) -> str:
+    if defer_payloads:
+        if is_audio_column(c):
+            return "'Audio (on demand)'"
+        if c.kind in {"array", "binary", "struct", "map"}:
+            return f"'{c.kind.capitalize()} (on demand)'"
     q = ident(c.name)
     shape = shape_metadata(c, columns or {})
     if c.kind == "array":
@@ -274,9 +285,10 @@ class Dataset:
                             "hive_partitioning": hive_partitioning_enabled(parquet)}
             if parquet:
                 self.db.read_parquet(parquet, **scan_options).create_view("raw_parquet")
+            json_options = {"format": "newline_delimited", "union_by_name": True, "sample_size": -1,
+                            "convert_strings_to_integers": False}
             if jsonl:
-                self.db.read_json(jsonl, format="newline_delimited", union_by_name=True,
-                                  sample_size=-1, convert_strings_to_integers=False).create_view("raw_jsonl")
+                self.db.read_json(jsonl, **json_options).create_view("raw_jsonl")
             sources = [f"SELECT * FROM {name}" for name, files in
                        (("raw_parquet", parquet), ("raw_jsonl", jsonl)) if files]
             self.db.execute("CREATE VIEW raw_data AS " + " UNION ALL BY NAME ".join(sources))
@@ -307,8 +319,20 @@ class Dataset:
             else:
                 # Preserve actual user columns named filename/file_row_number. Single-thread scan makes fallback row keys repeatable.
                 self.db.execute("SET threads = 1")
-                self.db.execute(f"CREATE VIEW dataset AS SELECT *, '' AS {ident(self.file_key)}, "
-                                f"row_number() OVER () AS {ident(self.row_key)} FROM raw_data")
+                file_key = ident(self.file_key)
+                sources = []
+                if parquet:
+                    if "filename" in used:
+                        sources.append(f"SELECT *, '' AS {file_key} FROM raw_parquet")
+                    else:
+                        self.db.read_parquet(parquet, **scan_options, filename=True).create_view("origin_parquet")
+                        sources.append(f"SELECT * EXCLUDE(filename), filename AS {file_key} FROM origin_parquet")
+                if jsonl:
+                    self.db.read_json(jsonl, **json_options, filename=self.file_key).create_view("origin_jsonl")
+                    sources.append("SELECT * FROM origin_jsonl")
+                source = " UNION ALL BY NAME ".join(sources)
+                self.db.execute(f"CREATE VIEW dataset AS SELECT *, row_number() OVER () AS {ident(self.row_key)} "
+                                f"FROM ({source})")
             self._remote_counts = None
             if filesystem is not None and self._physical_keys:
                 counts = self.db.execute("SELECT file_name, num_rows FROM parquet_file_metadata(?)", [parquet]).fetchall()
@@ -384,7 +408,7 @@ class Dataset:
         page = max(0, min(int(page), max(0, (count - 1) // size)))
         offset = page * size
         file_key, row_key = ident(self.file_key), ident(self.row_key)
-        previews = [preview_expr(c, self.by_name) for c in self.columns]
+        previews = [preview_expr(c, self.by_name, defer_payloads=self._has_remote_parquet) for c in self.columns]
         select = "SELECT " + ", ".join([file_key, row_key, *previews]) + " FROM dataset"
         if self._remote_counts is not None and not where and not sort_column:
             rows = self._remote_page(select, file_key, row_key, offset, size)
@@ -416,7 +440,9 @@ class Dataset:
             else:
                 expr = ident(c.name)
             order.append(expr + (" DESC" if descending else " ASC") + " NULLS LAST")
-        order.extend([file_key, row_key])
+        if self._physical_keys:
+            order.append(file_key)
+        order.append(row_key)
         sql = select + where + " ORDER BY " + ", ".join(order) + limit
         rows = self.db.execute(sql, [*params, size, offset] if limit else params).fetchall()
         return self._page_result(rows, count, page, size)
@@ -452,10 +478,16 @@ class Dataset:
 
     def detail(self, key: tuple) -> dict:
         """Inspect scalar fields and metadata, never materialize complex payloads."""
-        expressions = [preview_expr(c, self.by_name) if c.kind in {"array", "struct", "binary", "map"}
+        expressions = [preview_expr(c, self.by_name, defer_payloads=self._has_remote_parquet)
+                       if c.kind in {"array", "struct", "binary", "map"} or (self._has_remote_parquet and is_audio_column(c))
                        else (f"left(CAST({ident(c.name)} AS VARCHAR), 12000)" if c.kind == "text" else ident(c.name))
                        for c in self.columns]
         return dict(zip(self.by_name, self._row(key, expressions)))
+
+    def record(self, key: tuple) -> dict:
+        values = self._row(key, [ident(c.name) for c in self.columns])
+        return {c.name: json.loads(value) if c.type == "JSON" and value is not None else value
+                for c, value in zip(self.columns, values, strict=True)}
 
     def value(self, key: tuple, column: str, action: str):
         """Explicit, single-column payload retrieval (Show / Play / Download)."""

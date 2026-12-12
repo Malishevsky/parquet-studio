@@ -8,8 +8,9 @@ import shutil
 import tempfile
 
 from .arrays import format_array
-from .audio import audio_candidate, audio_payload, format_detail, local_audio
+from .audio import AUDIO_PATH_FIELDS, audio_candidate, audio_payload, format_detail, get_value, local_audio
 from .dataset import Dataset, has_json_preview, is_array_column, is_audio_column
+from .row_export import save_record
 from .ssh import SSHConnection, download_jsonl, fetch_audio, list_remote, remote_datasets
 
 
@@ -17,6 +18,8 @@ from .ssh import SSHConnection, download_jsonl, fetch_audio, list_remote, remote
 class RemoteSource:
     connection: SSHConnection
     path: str
+    base: str
+    origins: dict[str, str]
     cache: tempfile.TemporaryDirectory | None
     filesystem: object | None
 
@@ -76,8 +79,17 @@ class Service:
         def run(connection):
             if cancel.is_set():
                 raise InterruptedError("Operation cancelled.")
+            if not connection.sftp_ready:
+                progress("Starting the SFTP subsystem...", -1)
+            sftp = connection.open_sftp(cancel)
             progress(status, -1)
-            return operation(connection)
+            try:
+                with connection.cancel_sftp_reads(cancel):
+                    return operation(connection, sftp)
+            except Exception:
+                if cancel.is_set():
+                    raise InterruptedError("Operation cancelled.") from None
+                raise
 
         for connection in (self._ssh, self._dataset_connection()):
             if connection is not None and connection.matches(profile, password):
@@ -85,6 +97,8 @@ class Service:
                 try:
                     return run(connection)
                 except InterruptedError:
+                    raise
+                except TimeoutError:
                     raise
                 except (SSHException, EOFError):
                     break
@@ -94,16 +108,18 @@ class Service:
                     break
         if cancel.is_set():
             raise InterruptedError("Operation cancelled.")
-        progress("Connecting to SSH server...", -1)
-        connection = SSHConnection(profile, password, self.settings.known_hosts, approved)
+        progress("Connecting and signing in over SSH...", -1)
+        connection = SSHConnection(profile, password, self.settings.known_hosts, approved, cancel)
         self._set_connection(connection)
         return run(connection)
 
     def _open_dataset(self, path, cancel, progress, remote=None, **options):
-        progress("Reading dataset schema...", -1)
+        progress("Reading Parquet metadata over SFTP..." if options.get("filesystem")
+                 else "Reading dataset schema...", -1)
         dataset = None
         try:
             dataset = Dataset(path, **options)
+            progress("Loading the first page...", -1)
             snapshot = self._snapshot(dataset, dataset.page())
             if cancel.is_set(): raise InterruptedError("Operation cancelled.")
             snapshot["path"] = remote.path if remote else str(dataset.path)
@@ -119,14 +135,12 @@ class Service:
         return self._open_dataset(path, cancel, progress)
 
     def browse(self, profile, password, path, approved, cancel, progress):
-        from paramiko import SSHException
-
-        def browse(connection):
+        def browse(connection, sftp):
             try:
-                result = list_remote(connection.sftp, path)
+                result = list_remote(sftp, path)
             except TimeoutError:
                 connection.reset_sftp()
-                raise SSHException("Timed out reading the remote directory.") from None
+                raise TimeoutError("The SFTP server did not respond while listing the directory.") from None
             if cancel.is_set():
                 raise InterruptedError("Operation cancelled.")
             return result
@@ -135,25 +149,23 @@ class Service:
                                       browse, "Reading remote directory...")
 
     def open_remote(self, profile, password, path, approved, cancel, progress):
-        from paramiko import SSHException
-
-        def open_dataset(connection):
+        def open_dataset(connection, sftp):
             cache = None
             try:
                 try:
-                    remote_path, remote_base, files = remote_datasets(connection.sftp, path, cancel)
+                    remote_path, remote_base, files = remote_datasets(sftp, path, cancel)
                     jsonl = [file for file in files if file.format == "jsonl"]
                     cached_jsonl = []
                     if jsonl:
                         cache = tempfile.TemporaryDirectory(prefix="dataset-", dir=self.settings.cache)
-                        cached_jsonl = download_jsonl(connection.sftp, jsonl, remote_base,
+                        cached_jsonl = download_jsonl(sftp, jsonl, remote_base,
                                                      Path(cache.name), cancel, progress)
                 except InterruptedError:
                     connection.reset_sftp()
                     raise
                 except TimeoutError as exc:
                     connection.reset_sftp()
-                    raise SSHException("Timed out downloading the remote dataset.") from exc
+                    raise TimeoutError("The SFTP server did not respond while reading dataset files.") from exc
                 parquet = [file for file in files if file.format == "parquet"]
                 filesystem, parquet_paths = None, []
                 if parquet:
@@ -161,7 +173,9 @@ class Service:
 
                     filesystem = SFTPFilesystem(connection, parquet, cancel)
                     parquet_paths = filesystem.paths()
-                remote = RemoteSource(connection, remote_path, cache, filesystem)
+                origins = {path: file.path for path, file in zip(parquet_paths, parquet, strict=True)}
+                origins.update({path: file.path for path, file in zip(cached_jsonl, jsonl, strict=True)})
+                remote = RemoteSource(connection, remote_path, remote_base, origins, cache, filesystem)
                 return self._open_dataset(remote_path, cancel, progress, remote,
                                           parquet=parquet_paths, jsonl=cached_jsonl,
                                           file_size=sum(file.size for file in files), filesystem=filesystem)
@@ -174,9 +188,11 @@ class Service:
                                       open_dataset, "Checking remote dataset files...")
 
     def _query(self, cancel, method, *args, **kwargs):
-        if self._remote and self._remote.filesystem is not None:
-            self._remote.filesystem.cancel = cancel
         try:
+            if self._remote and self._remote.filesystem is not None:
+                self._remote.filesystem.cancel = cancel
+                with self._remote.connection.cancel_sftp_reads(cancel):
+                    return method(*args, **kwargs)
             return method(*args, **kwargs)
         except Exception:
             if cancel.is_set():
@@ -192,9 +208,8 @@ class Service:
 
     def detail(self, row, cancel, progress):
         progress("Reading row metadata...", -1)
-        if not 0 <= row < len(self.keys): raise ValueError("Select a row on the current page.")
         dataset = self._require()
-        key = self.keys[row]
+        key = self._row_key(row)
         result = self._query(cancel, dataset.detail, key)
         if cancel.is_set(): raise InterruptedError("Operation cancelled.")
         self.current_detail, self.current_key = result, key
@@ -208,6 +223,27 @@ class Service:
             fields.append({"name": c.name, "type": c.type, "text": format_detail(value),
                            "audio": audio and value != "NULL", "show": show})
         return fields
+
+    def _row_key(self, row):
+        if not 0 <= row < len(self.keys):
+            raise ValueError("Select a row on the current page.")
+        return self.keys[row]
+
+    def export_record(self, row, row_number, directory, cancel, progress):
+        dataset = self._require()
+        key = self._row_key(row)
+        progress("Reading the selected record…", -1)
+        values = self._query(cancel, dataset.record, key)
+        audio_fields = {c.name for c in dataset.columns
+                        if values[c.name] is not None and not is_array_column(c, dataset.by_name)
+                        and (is_audio_column(c) or audio_candidate(c.name, values[c.name]))}
+        structured_paths = {path for column in audio_fields
+                            if isinstance(path := get_value(values[column], *AUDIO_PATH_FIELDS), str)}
+        audio_fields = {column for column in audio_fields
+                        if not (isinstance(values[column], str) and values[column] in structured_paths)}
+        return save_record(directory, dataset.path.stem, row_number, values, audio_fields,
+                           lambda value, output: self._audio_file(value, key[0], output, cancel, progress),
+                           cancel, progress)
 
     def _value(self, column, action, cancel):
         if self.current_key is None or column not in self.current_detail:
@@ -237,18 +273,7 @@ class Service:
             self.audio_dir = Path(tempfile.mkdtemp(prefix="audio-", dir=self.settings.cache))
         output = Path(tempfile.mkdtemp(prefix="clip-", dir=self.audio_dir))
         try:
-            mode, path = audio_payload(value, output)
-            if mode == "reference":
-                if self._remote:
-                    dest = output / ("audio" + Path(path).suffix.lower())
-                    remote = self._remote
-                    try:
-                        path = fetch_audio(remote.connection.sftp, remote.path, path, dest, cancel)
-                    except (InterruptedError, TimeoutError):
-                        remote.connection.reset_sftp()
-                        raise
-                else:
-                    path = local_audio(self.dataset.path, path)
+            path = self._audio_file(value, self.current_key[0], output, cancel, progress)
             if cancel.is_set(): raise InterruptedError("Operation cancelled.")
             if destination:
                 target = Path(destination)
@@ -262,6 +287,28 @@ class Service:
             return str(path)
         except BaseException:
             shutil.rmtree(output, ignore_errors=True)
+            raise
+
+    def _audio_file(self, value, origin, output, cancel, progress):
+        mode, path = audio_payload(value, output)
+        if mode == "file":
+            return path
+        remote = self._remote
+        if remote is None:
+            return local_audio(self.dataset.path, path, origin)
+
+        destination = output / ("audio" + Path(path).suffix.lower())
+        progress("Fetching the referenced audio file over SFTP...", -1)
+        try:
+            sftp = remote.connection.open_sftp(cancel)
+            with remote.connection.cancel_sftp_reads(cancel):
+                return fetch_audio(sftp, remote.base, path, destination, cancel, remote.origins.get(origin, ""))
+        except (InterruptedError, TimeoutError):
+            remote.connection.reset_sftp()
+            raise
+        except Exception:
+            if cancel.is_set():
+                raise InterruptedError("Operation cancelled.") from None
             raise
 
     def close(self):

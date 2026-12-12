@@ -1,5 +1,7 @@
 include README.md LICENSE VERIFICATION.md
 recursive-include src/parquet_studio/qml *.qml
+include src/parquet_studio/qml/qmldir
+recursive-include src/parquet_studio/assets *.png *.ico
 recursive-include scripts *.py *.ps1
 recursive-include packaging *.spec *.iss
 recursive-include tests *.py

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import closing
 from datetime import datetime, timezone
 from threading import RLock
 from urllib.parse import quote
@@ -61,7 +62,6 @@ class SFTPFilesystem(AbstractFileSystem):
 
 class SFTPRangeFile(AbstractBufferedFile):
     def __init__(self, filesystem, file):
-        self._handle = None
         super().__init__(filesystem, file.path, cache_type="none", size=file.size)
 
     def _fetch_range(self, start, end):
@@ -86,28 +86,22 @@ class SFTPRangeFile(AbstractBufferedFile):
                     else:
                         missing.append((offset, min(block_size, self.size - offset)))
                 if missing:
-                    if self._handle is None:
-                        self._handle = fs.connection.sftp.open(self.path, "rb")
-                    reads = self._handle.readv(missing, max_concurrent_prefetch_requests=32)
-                    for (offset, length), data in zip(missing, reads, strict=True):
-                        _check(fs.cancel)
-                        if len(data) != length:
-                            raise OSError(f"Remote Parquet file changed during reading: {self.path}")
-                        chunks[offset] = data
-                        fs._blocks[self.path, offset] = data
-                        if len(fs._blocks) > fs.cache_blocks:
-                            fs._blocks.popitem(last=False)
+                    sftp = fs.connection.open_sftp(fs.cancel)
+                    # A Paramiko readv worker updates prefetch state on the
+                    # handle. Keep successive batches on separate handles so
+                    # a completed batch cannot interfere with the next one.
+                    with closing(sftp.open(self.path, "rb")) as handle:
+                        reads = handle.readv(missing, max_concurrent_prefetch_requests=32)
+                        for (offset, length), data in zip(missing, reads, strict=True):
+                            _check(fs.cancel)
+                            if len(data) != length:
+                                raise OSError(f"Remote Parquet file changed during reading: {self.path}")
+                            chunks[offset] = data
+                            fs._blocks[self.path, offset] = data
+                            if len(fs._blocks) > fs.cache_blocks:
+                                fs._blocks.popitem(last=False)
                 for offset in batch:
                     left = max(0, start - offset)
                     right = min(block_size, end - offset)
                     result.extend(chunks[offset][left:right])
         return bytes(result)
-
-    def close(self):
-        try:
-            if self._handle is not None:
-                with self.fs._lock:
-                    self._handle.close()
-                self._handle = None
-        finally:
-            super().close()

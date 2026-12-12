@@ -24,6 +24,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile=..\..\src\parquet_studio\assets\parquet-studio.ico
 OutputDir={#OutputDirPath}
 OutputBaseFilename=ParquetStudio-{#MyAppVersion}-windows-x64-setup
 Compression=lzma2

@@ -1,3 +1,4 @@
+import base64
 import json
 from pathlib import Path
 import wave
@@ -17,6 +18,16 @@ def test_waveform_pcm(tmp_path):
         assert (reader.getframerate(), reader.getnchannels(), reader.getnframes()) == (16000, 1, 4)
     assert magic_suffix(path.read_bytes()) == ".wav"
     assert audio_candidate("audio", path.read_bytes())
+
+
+def test_base64_wav_and_jsonl_audio_reference(tmp_path):
+    _, wav = audio_payload({"samples": [0.0, 0.4], "sample_rate": 8000}, tmp_path)
+    original = wav.read_bytes()
+    encoded = base64.b64encode(original).decode("ascii")
+    assert audio_candidate("voice", encoded)
+    assert audio_payload({"bytes": encoded, "path": "clip.wav"}, tmp_path)[1].read_bytes() == original
+    assert audio_payload("data:audio/wav;base64," + encoded, tmp_path)[1].read_bytes() == original
+    assert audio_payload({"audio_filepath": "clip.wav"}, tmp_path) == ("reference", "clip.wav")
 
 
 def test_stereo_pcm(tmp_path):
@@ -84,6 +95,21 @@ def test_corrupt_config_preserved(tmp_path):
     loaded = Settings(tmp_path)
     assert loaded.warning
     assert list(tmp_path.glob("config-invalid-*.json"))
+
+
+def test_theme_persists_without_requiring_new_settings(tmp_path):
+    settings = Settings(tmp_path)
+    settings.save_profile({"host": "example.org"})
+    assert "theme" not in settings.data
+    assert Settings(tmp_path).theme == "light"
+
+    settings.set_theme("dark")
+    reloaded = Settings(tmp_path)
+    assert reloaded.theme == "dark"
+    assert reloaded.data["profiles"][0]["host"] == "example.org"
+
+    reloaded.set_theme("light")
+    assert Settings(tmp_path).theme == "light"
 
 
 def test_history_limit(tmp_path):
